@@ -1,0 +1,77 @@
+# Your own Telegram account for an MCP client on this computer (see README.md):
+#
+#   cp -r config.example config
+#   docker compose up -d --build
+#   docker compose exec server ghostwriter login
+#
+# To get voice messages as text: run "docker compose run --rm get-model", put COMPOSE_PROFILES=speech in .env, and run "up"
+# again. For a client on another device: docs/remote.md.
+name: ghostwriter
+
+x-tight: &tight
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-image: &image
+  build: {context: ., target: server}
+  image: ghostwriter:1.0.0
+
+services:
+  server:                                       # holds the login and only talks to Telegram
+    <<: [*tight, *image]
+    container_name: ghostwriter
+    group_add: ["10079"]                        # the workers' group, to reach their sockets
+    dns: ["127.0.0.1"]                          # it knows Telegram's addresses, so it never looks up a name
+    environment:
+      GHOSTWRITER_DEVICE: ${GHOSTWRITER_DEVICE:-GhostWriter}  # the name of this login in Telegram's list of devices
+    volumes:
+      - private:/data/private
+      - {type: bind, source: ./config, target: /data/config, read_only: true, bind: {create_host_path: false}}
+      - media:/run/media:ro
+      - speech:/run/speech:ro
+    mem_limit: 768m
+    pids_limit: 128
+    stop_grace_period: 30s                      # lets a message that is being sent finish
+    healthcheck: {test: [CMD, ghostwriter, health], interval: 1m, timeout: 25s, start_period: 30s}
+
+  media:                                        # opens photos and videos from strangers: no network, no login
+    <<: [*tight, *image]
+    container_name: ghostwriter-media
+    command: media
+    user: "10078:10079"
+    network_mode: none
+    volumes: ["media:/run/media"]
+    mem_limit: 3g
+    pids_limit: 64
+    healthcheck: {test: [CMD, test, -S, /run/media/media.sock], interval: 1m, start_period: 10s}
+
+  speech:                                       # transcribes voice messages: no network, no login
+    <<: *tight
+    build: {context: ., target: speech}
+    image: ghostwriter-speech:1.0.0
+    profiles: [speech]
+    container_name: ghostwriter-speech
+    user: "10080:10079"
+    network_mode: none
+    volumes: ["speech:/run/speech", "model:/model:ro"]
+    mem_limit: 4g
+    pids_limit: 256
+    cpu_shares: 256                             # everything else on this machine goes first
+    healthcheck: {test: [CMD, test, -S, /run/speech/speech.sock], interval: 1m, start_period: 1m}
+
+  get-model:                                    # run once: downloads 660 MB from huggingface.co and verifies every file
+    <<: [*tight, *image]
+    profiles: [setup]
+    restart: "no"
+    command: get-model
+    user: "10080:10079"
+    volumes: ["model:/model"]
+    mem_limit: 512m
+
+volumes:
+  private:                                      # contains the login: whoever can read it is signed in as you
+  media:
+  speech:
+  model:

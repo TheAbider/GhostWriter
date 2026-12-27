@@ -1,0 +1,7 @@
+# yours: who you never message, addresses, keys. The login itself is never here, only in a Docker volume
+/config/
+.env
+*.session
+*.session-journal
+app.json
+__pycache__/

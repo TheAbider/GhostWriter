@@ -1,0 +1,74 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IN_IMAGE: docker run --rm --network none -v ${{ github.workspace }}:/w:ro -w /w --entrypoint python ghostwriter-speech:test
+
+jobs:
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: docker build -t ghostwriter-speech:test --target speech .
+      - run: $IN_IMAGE tests/checks.py
+
+  breaks:                               # tests the tests, in parts
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: docker build -t ghostwriter-speech:test --target speech .
+      - run: $IN_IMAGE tests/breaks.py -j 4 --part ${{ matrix.part }}/4
+
+  whole:                                # the real containers, set up like the README says, without an account
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: cp -r config.example config
+      - run: docker compose up -d --build --wait
+      - run: python3 tests/whole.py
+      - name: compose.remote.yaml is valid
+        run: docker compose -f compose.yaml -f compose.remote.yaml config -q
+        env: {GHOSTWRITER_HOST: tg.example.com, GHOSTWRITER_TEAM: team, GHOSTWRITER_APP: app, GHOSTWRITER_OWNER: you@example.com, TUNNEL_TOKEN: none}
+
+  voice:                                # with the real model, 660 MB: only when started manually
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - run: cp -r config.example config
+      - run: docker compose run --rm get-model
+      - run: docker compose --profile speech up -d --build --wait
+      - name: transcribe a synthetic voice
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -qq -y espeak-ng >/dev/null
+          espeak-ng -s 140 -w said.wav 'The train leaves on Friday morning, and we have to be there early. Please bring the blue jacket.'
+          docker compose exec -T server ghostwriter hear < said.wav | tee heard.txt
+          for word in train Friday morning early jacket; do grep -q "$word" heard.txt; done

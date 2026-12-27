@@ -1,0 +1,4 @@
+# the build only gets the code and the package lists, never a login or your rules
+*
+!packages/*.txt
+!ghostwriter/*.py

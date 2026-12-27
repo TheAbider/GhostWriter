@@ -1,0 +1,58 @@
+# For a client on another device, through Cloudflare. Follow docs/remote.md step by step. With these lines in .env, every
+# "docker compose" command here uses both files:
+#
+#   COMPOSE_FILE=compose.yaml:compose.remote.yaml
+#   GHOSTWRITER_HOST=tg.example.com
+#   GHOSTWRITER_TEAM=your-team
+#   GHOSTWRITER_APP=the application's audience tag
+#   GHOSTWRITER_OWNER=you@example.com
+#   TUNNEL_TOKEN=the tunnel's token
+services:
+  server:
+    environment:
+      GHOSTWRITER_FRONT: 0.0.0.0:8771           # not published anywhere: only the tunnel shares a network with it
+      GHOSTWRITER_HOST: ${GHOSTWRITER_HOST:?see docs/remote.md}
+      GHOSTWRITER_TEAM: ${GHOSTWRITER_TEAM:?see docs/remote.md}
+      GHOSTWRITER_APP: ${GHOSTWRITER_APP:?see docs/remote.md}
+      GHOSTWRITER_OWNER: ${GHOSTWRITER_OWNER:?see docs/remote.md}
+      GHOSTWRITER_KEYS: ${GHOSTWRITER_KEYS:-}
+    networks: [default, front]
+    volumes: ["keys:/run/keys:ro"]
+
+  keys:                                         # keeps Cloudflare's public keys up to date, so the server can verify every token
+    build: {context: ., target: server}
+    image: ghostwriter:1.0.0
+    container_name: ghostwriter-keys
+    command: keys
+    user: "10081:10079"
+    environment:
+      GHOSTWRITER_TEAM: ${GHOSTWRITER_TEAM:?see docs/remote.md}
+    networks: [out]
+    volumes: ["keys:/run/keys"]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 32
+
+  tunnel:
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    container_name: ghostwriter-tunnel
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?see docs/remote.md}
+    networks: [front, out]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 64
+
+networks:
+  front: {internal: true}
+  out:
+
+volumes:
+  keys:
