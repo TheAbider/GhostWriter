@@ -32,29 +32,9 @@ Normally, catching up means opening every chat, and everybody sees that you read
 
 It logs in as you, the same way Telegram Desktop does. It isn't a bot, and it isn't built for mass messaging.
 
-```mermaid
----
-config:
-  look: classic
-  theme: base
-  htmlLabels: false
-  flowchart: {wrappingWidth: 320, padding: 16, diagramPadding: 10, nodeSpacing: 34, rankSpacing: 46}
-  themeVariables: {primaryColor: "#1b2733", primaryTextColor: "#e6edf3", primaryBorderColor: "#3fb68b", lineColor: "#7d8794", clusterBkg: "#8b949e1f", clusterBorder: "#8b949e80", titleColor: "#737d88", edgeLabelBackground: "#303a46"}
-  themeCSS: ".node rect, .cluster rect {rx: 8px; ry: 8px} .edgeLabel rect, .edgeLabel .background {opacity: 1; fill: #303a46; rx: 5px} .edgeLabel text, .edgeLabel tspan {fill: #e6edf3; font-size: 14px} .cluster-label text, .cluster-label tspan {font-weight: 600}"
----
-flowchart TB
-  client["Your MCP client<br/>asks for your chats and shows you<br/>every message before it is sent"]
-  tg["Telegram"]
-  subgraph docker["Docker"]
-    server["server<br/>has your login and your rules"]
-    media["media<br/>opens photos and videos<br/>no network, no login"]
-    speech["speech (optional)<br/>turns voice messages into text<br/>no network, no login"]
-  end
-  client <-->|"stdio, SSH,<br/>or HTTPS"| server
-  tg <--> server
-  server <--> media
-  server <--> speech
-```
+<p align="center">
+  <img src="docs/images/containers.png" alt="Your MCP client talks to the server container, which has your login and talks to Telegram. The media and speech containers have no network and no login." width="100%">
+</p>
 
 ## Features
 

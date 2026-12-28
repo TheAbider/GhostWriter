@@ -1,0 +1,12 @@
+flowchart TB
+  client["Your MCP client<br/>asks for your chats and shows you<br/>every message before it is sent"]
+  tg["Telegram"]
+  subgraph docker["Docker"]
+    server["server<br/>has your login and your rules"]
+    media["media<br/>opens photos and videos<br/>no network, no login"]
+    speech["speech (optional)<br/>turns voice messages into text<br/>no network, no login"]
+  end
+  client <-->|"stdio, SSH,<br/>or HTTPS"| server
+  tg <--> server
+  server <--> media
+  server <--> speech
