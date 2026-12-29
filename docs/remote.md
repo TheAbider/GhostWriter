@@ -9,7 +9,10 @@ If your client can start a program and you can log in to the server with an SSH 
 ```json
 {
   "mcpServers": {
-    "ghostwriter": {"command": "ssh", "args": ["my-server", "docker", "exec", "-i", "ghostwriter", "ghostwriter", "stdio"]}
+    "ghostwriter": {
+      "command": "ssh",
+      "args": ["my-server", "docker", "exec", "-i", "ghostwriter", "ghostwriter", "stdio"]
+    }
   }
 }
 ```

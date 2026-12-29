@@ -38,7 +38,10 @@ You need Docker with Compose, and your own `api_id` and `api_hash` from <https:/
    ```json
    {
      "mcpServers": {
-       "ghostwriter": {"command": "docker", "args": ["exec", "-i", "ghostwriter", "ghostwriter", "stdio"]}
+       "ghostwriter": {
+         "command": "docker",
+         "args": ["exec", "-i", "ghostwriter", "ghostwriter", "stdio"]
+       }
      }
    }
    ```
@@ -52,7 +55,8 @@ Sending needs a client that can show you a form (MCP calls that [elicitation](ht
 You get a form like this:
 
 ```
-Send these 4 messages from your Telegram account? Uncheck anything you don't want to send. You can change a text in the field below it.
+Send these 4 messages from your Telegram account? Uncheck anything you don't want to send.
+You can change a text in the field below it.
 
 Left out:
 message 5 (Rowan): the owner never wants to message this chat
