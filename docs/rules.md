@@ -25,7 +25,7 @@ GhostWriter reads three files from `config/`. You write them, and the server onl
 - **`hide`**: chats that aren't listed, read, searched, or found. This hides the chat itself, not what that person writes in a group. Telegram's own account, where login codes arrive, and your Saved Messages are always hidden.
 - **`refuse`**: text that never belongs in your messages. The example is a long dash.
 - **`stickers`**: `"all"`, or `"labeled"` for only the ones described in `labels.json`. `"labeled"` is the default.
-- **`timezone`**: used for the times you see. The default is UTC.
+- **`timezone`**: used for the times you see, the days you search by, and scheduled messages. The default is UTC, so set it before you schedule anything.
 - **`about`**: a comment for yourself. Nothing reads it.
 
 You can enter a person by id or by name. The id is safer, because names can change. `find_chat` shows it. A name matches the @username, the display name, or a whole word of either, ignoring case. If a `never` entry doesn't match any chat, you get a warning, because a typo protects nobody. `"quiet": true` turns that warning off.
@@ -37,7 +37,7 @@ An unknown key or a wrong type makes the whole file invalid. That's on purpose: 
 | Key | Default | What It Limits |
 |---|---|---|
 | `batch` | 60 | Messages in one batch |
-| `day` | 1000 | Messages in 24 hours |
+| `day` | 1000 | Messages in 24 hours. A scheduled one counts when you approve it and when it goes out |
 | `first_day` | 10 | First messages to people you have no chat with yet, in 24 hours |
 | `same_text` | 5 | Chats that get the same text (over 20 characters), in 24 hours |
 | `links_day` | 10 | Messages with a link, in 24 hours |

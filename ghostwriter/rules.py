@@ -8,11 +8,12 @@ rules.json (every key is optional except `never`):
   refuse    text that never belongs in the owner's messages, like a long dash: a message with it is refused
   stickers  "labeled" (the default): only stickers and GIFs described in labels.json can be sent; "all": the others too
   limits    see LIMITS
-  timezone  for the times shown, like "Europe/Berlin" (default: UTC)
+  timezone  for the times shown and the times asked for, like "Europe/Berlin" (default: UTC)
   about     a comment for the owner; nothing reads it
 
 Without a valid rules.json nothing is shown or sent at all: a typo must never open the door.
 """
+import datetime
 import json
 import re
 import zoneinfo
@@ -31,6 +32,10 @@ SERVICE = frozenset((777000, 42777, 489000))
 
 class BadRules(Exception):
     pass
+
+
+class BadTime(Exception):
+    """A time that can't be read, in words the reader can act on."""
 
 
 def words(text):
@@ -108,21 +113,32 @@ class Rules:
         said = labels.get(str(number))
         return said or ('' if self.any_sticker and said is None else None)
 
+    def moment(self, text, end=False):
+        """A day ("2026-12-24") or a minute ("2026-12-24 18:00") in the owner's timezone. A day by itself means its first moment,
+        or with `end` the first moment after it."""
+        found = re.fullmatch(r'(\d{4})-(\d\d?)-(\d\d?)(?:[ T]+(\d\d?):(\d\d))?', text.strip())
+        try:
+            at = datetime.datetime(*(int(x) for x in found.groups() if x), tzinfo=self.tz)
+        except (AttributeError, ValueError):
+            raise BadTime(f'"{text[:40]}" is not a time like "2026-12-24" or "2026-12-24 18:00"') from None
+        return at + datetime.timedelta(days=1) if end and not found[4] else at
+
     def unmatched(self, chats):
         """The `never` entries that match no chat: a name with a typo protects nobody."""
         return [e for e in self.never if not e.get('quiet') and not any(self._matches(e, c.id, c.name, c.username) for c in chats)]
 
 
-def why_not(rules, chat):
-    """Why this chat can't be messaged, or ''."""
+def why_not(rules, chat, archived=False):
+    """Why this chat can't be messaged, or ''. `archived`: the owner asked for exactly this chat, archived or not. That only
+    allows an archived chat, nothing else: whoever is on the never list stays on it."""
     if rules is None:
         return 'the rules file can\'t be read, so nothing is sent'
     if rules.is_hidden(chat.id, chat.name, chat.username):
         return 'this chat is not available here'
     if rules.is_never(chat.id, chat.name, chat.username):
         return 'the owner never wants to message this chat'
-    if chat.archived:
-        return 'the chat is archived, and archived chats are never messaged'
+    if chat.archived and not archived:
+        return 'the chat is archived: only if the owner asked for exactly this one, set "archived": true'
     if chat.kind == 'bot':
         return 'this is a bot'
     if chat.kind not in ('person', 'group', 'self'):

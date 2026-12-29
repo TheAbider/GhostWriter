@@ -3,7 +3,7 @@
   login           sign in to your account: asks for the app's api_id and api_hash, your phone number, and the code
   logout          end that login at Telegram and delete the file
   stdio           the MCP server on standard input and output, for a client on this computer or over SSH
-  prove           read some of your unread chats and show that Telegram noticed nothing
+  prove           use every way of reading once and show that Telegram noticed nothing
   call TOOL JSON  run one of the reading tools and print the answer: call inbox '{"limit": 5}'
   hear < FILE     transcribe an audio file, to test the speech worker
   table           Telegram's own number for each of your stickers and saved GIFs, for labels.json
@@ -19,6 +19,7 @@ What the containers run themselves:
 """
 import asyncio
 import contextlib
+import functools
 import importlib
 import inspect
 import json
@@ -96,6 +97,13 @@ def hear():
         sys.exit(str(e))
 
 
+async def waiting(run):
+    """For the commands that do nothing most of the time. The loop has to get the stop signal itself: a plain handler misses one
+    that arrives just before the loop goes to sleep."""
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, sys.exit)
+    await run()
+
+
 def main():
     command, rest = (sys.argv[1] if len(sys.argv) > 1 else ''), [a for a in sys.argv[2:] if a != '--pictures']
     if command == 'call' and len(rest) in (1, 2):
@@ -108,6 +116,8 @@ def main():
     else:
         run = {'stdio': stdio, 'health': health, 'hear': hear}[command]
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())        # without it a container's first process ignores the stop signal
+    if command in ('media', 'speech', 'keys'):
+        run = functools.partial(waiting, run)
     try:
         asyncio.run(run()) if inspect.iscoroutinefunction(run) else run()
     except (KeyboardInterrupt, EOFError):

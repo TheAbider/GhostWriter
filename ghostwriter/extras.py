@@ -5,6 +5,7 @@ the server itself, so they can read and nothing else.
   table   Telegram's own number for every sticker in the owner's packs and every saved GIF, for labels.json.
 """
 import asyncio
+import datetime
 import json
 import sys
 import urllib.request
@@ -24,15 +25,16 @@ def through_the_server(tool, **args):
             out = json.load(found)
     except OSError as e:
         sys.exit(f'the server does not answer ({e})')
-    if out.get('isError') or 'error' in out:
-        sys.exit(f'the server could not do it: {tool}')
-    return ''.join(p.get('text', '') for p in out['content'])
+    text = out.get('error') or ''.join(p.get('text', '') for p in out['content'])
+    if out.get('isError') or 'error' in out:                    # no other error is shown, since it could quote a chat
+        sys.exit(f'the server could not do it: {tool}' + f' ({text})' * text.startswith('Telegram is limiting'))
+    return text
 
 
 async def prove(pause=6):
-    """Reads three unread chats with the server's own tool, and has it transcribe a voice message and a video message the
-    owner has not played yet (from the largest groups or channels that have one, never one a person sent them). Without the
-    speech worker no voice message is ever fetched, so that part is skipped.
+    """Reads three unread chats with the server's own tool, uses every other way of reading once, and has the server transcribe a
+    voice message and a video message the owner has not played yet (from the largest groups or channels that have one, never
+    one a person sent them). Without the speech worker no voice message is ever fetched, so that part is skipped.
     Before and after, it asks Telegram itself for every chat's unread count and read mark, whether those two still count as
     not played, and for the account's own "last seen". Exits with 1 if any of it changed."""
     rules = Rules.load(f'{paths.CONFIG}/rules.json')
@@ -40,6 +42,9 @@ async def prove(pause=6):
     def may(d, unread=True):
         who = d.id, d.name or '', getattr(d.entity, 'username', '') or ''
         return (d.unread_count or not unread) and not rules.is_never(*who) and not rules.is_hidden(*who)
+
+    async def use(tool, **args):
+        return await asyncio.to_thread(through_the_server, tool, **args)
 
     def person(d):
         return isinstance(d.entity, t.User) and not d.entity.bot and not d.entity.support
@@ -71,13 +76,21 @@ async def prove(pause=6):
         if not some:
             sys.exit('There is no unread chat to test with.')
         for i in some:
-            text = await asyncio.to_thread(through_the_server, 'read_chats', chats=[i])
+            text = await use('read_chats', chats=[i])
             print('read an unread chat through the server:', text.count('\n'), 'lines')
+        day = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+        more = [('inbox', {'everything': True}), ('read_chats', {'chats': some, 'since': day}), ('left_on_read', {}),
+                ('saved_files', {'days': 30}), ('search_messages', {'text': 'happy', 'since': day}), ('saved_gifs', {}),
+                ('owner_notes', {})] + [('stickers', {'find': 'happy'})] * bool(await use('stickers'))
+        for tool, args in more:
+            print(f'used {tool}: {len(await use(tool, **args))} characters')
+        link = await tg(f.messages.GetWebPagePreviewRequest('https://www.youtube.com/watch?v=jNQXAC9IVRw'))
+        print('looked up the title of a link:', 'found' if getattr(getattr(link.media, 'webpage', None), 'title', '') else 'not there yet')
         new, heard = await not_heard(tg, before.values()), []
         if not speech.here():
             print('voice messages: skipped, because without the speech worker they are never fetched')
         for kind, (d, number) in new.items():
-            text = await asyncio.to_thread(through_the_server, 'look', chat=d.id, messages=[number])
+            text = await use('look', chat=d.id, messages=[number])
             print(f'a {kind} you have not played yet:', f'transcribed, {text.count(" ")} words' if '(transcript: "' in text
                   else 'fetched, but not transcribed')
         await asyncio.sleep(pause)

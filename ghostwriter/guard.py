@@ -3,13 +3,13 @@
 Telethon sends every request through TelegramClient._call (downloads and other data centers included; only the greeting of a
 new connection bypasses it). So this is the one place that decides, no matter what the code above it asks for:
 
-  reading   always: chats, messages, files, sticker packs, stories by number. Nothing on this list marks a chat as read,
-            shows the account as online, or tells anybody anything. There is one exception, which account.py stays away
-            from: opening somebody's story could count as viewing it, so _know() only asks for the owner's own and those
-            they replied to or forwarded. (Telegram's own transcripts are not on the list: they count as playing.)
-  sending   only inside `with sending():`, which only the outbox worker uses: a message, a sticker or GIF, an edit, a
-            reaction, "read up to here", and going offline again. Never to a chat in `refused`, and not at all until that
-            list is set.
+  reading   always: chats, messages, files, sticker packs, birthdays, the title behind a link, stories by number. Nothing on this
+            list marks a chat as read, shows the account as online, or tells anybody anything. There is one exception, which
+            account.py stays away from: opening somebody's story could count as viewing it, so _know() only asks for the owner's
+            own and those they replied to or forwarded. (Telegram's own transcripts are not on the list: they count as playing.)
+  sending   only inside `with sending():`, which only outbox.py uses: a message, a sticker, GIF, photo, or file, an album, an
+            edit, a reaction, "read up to here", and going offline again. Never to a chat in `refused`, and not at all until that
+            list is set. Taking back a scheduled message is allowed there too, whatever that list says: it sends nothing.
   signing   only for the client that the login and logout commands use.
 
 Everything else is refused here: deleting, joining, leaving, blocking, forwarding, calls, payments, settings, sessions.
@@ -31,12 +31,12 @@ READING = frozenset((
     f.upload.GetFileRequest, f.upload.GetCdnFileRequest, f.upload.GetCdnFileHashesRequest,
     f.upload.GetFileHashesRequest, f.upload.ReuploadCdnFileRequest,
     f.auth.ExportAuthorizationRequest,          # a file stored in another of Telegram's data centers
-    f.stories.GetStoriesByIDRequest,
+    f.stories.GetStoriesByIDRequest, f.contacts.GetBirthdaysRequest, f.messages.GetWebPagePreviewRequest,
 ))
 SENDING = frozenset((
-    f.messages.SendMessageRequest, f.messages.SendMediaRequest, f.messages.EditMessageRequest,
+    f.messages.SendMessageRequest, f.messages.SendMediaRequest, f.messages.SendMultiMediaRequest, f.messages.EditMessageRequest,
     f.messages.SendReactionRequest, f.messages.ReadHistoryRequest, f.channels.ReadHistoryRequest,
-    f.account.UpdateStatusRequest,
+    f.messages.DeleteScheduledMessagesRequest, f.account.UpdateStatusRequest,
 ))
 SIGNING = frozenset((
     f.auth.SendCodeRequest, f.auth.ResendCodeRequest, f.auth.SignInRequest, f.account.GetPasswordRequest,
@@ -48,6 +48,7 @@ SELF = 'self'                                           # the account's own Save
 
 _sending = contextvars.ContextVar('sending', default=False)
 _hurried = contextvars.ContextVar('hurried', default=False)
+asking = contextvars.ContextVar('asking', default='')   # what the library is asking for: its own log names the wrapping alone
 
 
 class NotAllowed(Exception):
@@ -100,11 +101,13 @@ def check(request, *, signing=False, refused=None):
         if request.offline is not True:
             raise NotAllowed('this server never shows the account as online')
         return
-    if refused is None:
-        raise NotAllowed('the list of chats that are never messaged was not loaded yet')
     to = peer_id(request.channel if kind is f.channels.ReadHistoryRequest else request.peer)
     if to is None:
         raise NotAllowed(f'{name} does not name a chat')
+    if kind is f.messages.DeleteScheduledMessagesRequest:
+        return
+    if refused is None:
+        raise NotAllowed('the list of chats that are never messaged was not loaded yet')
     if to in refused:
         raise NotAllowed('this chat is on the list of chats that are never messaged')
 
@@ -126,4 +129,5 @@ class Client(TelegramClient):
     async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
         for r in (request if utils.is_list_like(request) else (request,)):
             check(r, signing=self.signing, refused=self.refused)
+            asking.set(type(r).__name__.removesuffix('Request'))
         return await super()._call(sender, request, ordered=ordered, flood_sleep_threshold=flood_sleep_threshold)

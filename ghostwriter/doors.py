@@ -122,8 +122,8 @@ def front(server, host, team, app_id, owner, keys=''):
 
 # local
 
-LOCAL = frozenset(('owner_notes', 'inbox', 'wait_for_news', 'read_chats', 'search_messages', 'find_chat', 'look', 'stickers',
-                   'saved_gifs', 'send_status', 'stop_sending'))
+LOCAL = frozenset(('owner_notes', 'inbox', 'wait_for_news', 'left_on_read', 'read_chats', 'search_messages', 'find_chat', 'look',
+                   'saved_files', 'stickers', 'saved_gifs', 'send_status', 'stop_sending'))
 
 
 async def answer(send, status, body, kind=b'application/json'):
@@ -135,7 +135,7 @@ async def answer(send, status, body, kind=b'application/json'):
 
 class Local:
     """GET /healthz: 200 while the account answers (or nobody has signed in yet), 503 if it does not. POST /call: the same
-    tools for somebody on the server itself, except for the two that write. What is looked at here does not count as read
+    tools for somebody on the server itself, except for the ones that write. What is looked at here does not count as read
     or seen by the client."""
     def __init__(self, server, look):
         self.server, self.look = server, look

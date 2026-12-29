@@ -1,5 +1,6 @@
-"""The private folder: small JSON files that are always replaced as a whole, and the log of what was sent. All of it mode 600.
-Also the paths of the files the owner writes, which are only read here."""
+"""The private folder: small JSON files that are always replaced as a whole, small pictures, the log of what was sent, and what the
+owner changed in drafts. All of it mode 600. Also the paths of the files the owner writes, which are only read here."""
+import collections
 import json
 import os
 import tempfile
@@ -7,11 +8,11 @@ import time
 
 
 def save(path, data):
-    """The file holds either the old content or the new, never half of one."""
+    """The file holds either the old content or the new, never half of one. Bytes are written as is, anything else as JSON."""
     fd, new = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.new-')
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as file:      # mkstemp makes it mode 600
-            json.dump(data, file, ensure_ascii=False, indent=1)
+        with os.fdopen(fd, 'wb') as file:                       # mkstemp makes it mode 600
+            file.write(data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, indent=1).encode())
             file.flush()
             os.fsync(file.fileno())
         os.replace(new, path)
@@ -30,6 +31,8 @@ def load(path, empty):
 
 
 KEPT = 8 * 24 * 3600                    # seconds of the log to keep in memory; the file keeps all of it
+SMALL_MOST = 100_000                    # bytes of a picture that is worth keeping
+AROUND = 120                            # seconds around its time within which Telegram sends a scheduled message
 THEIRS = ('rules.json', 'guide.md', 'labels.json')
 
 
@@ -39,7 +42,9 @@ class Store:
         self.state = load(self.path('state.json'), {'seen': {}, 'looked': {}})
         self.people = load(self.path('people.json'), {})
         self._labels, self._labels_at = {}, None
+        self._numbers, self._planned = {}, {}   # what ours() looks at: {chat: numbers}, {chat: {(batch, n): (texts, when)}}
         self._sent = self._read_log()
+        self.edits = collections.deque(self._lines('edits.jsonl'), 10)      # the last texts the owner changed in a form
 
     def path(self, name):
         return os.path.join(self.config if name in THEIRS else self.folder, name)
@@ -93,6 +98,26 @@ class Store:
     def has_looked(self, number):
         return self.state['looked'].get(number, 0) > self.now() - 7 * 86400
 
+    # the owner's packs as Telegram last listed them, and a small picture of each sticker and GIF: all that a search needs
+    def packs(self):
+        """[{"id", "hash", "short", "stickers": [[number, emoji], ...]}, ...] in the owner's order."""
+        return load(self.path('packs.json'), [])
+
+    def keep_packs(self, packs):
+        save(self.path('packs.json'), packs)
+
+    def small(self, number):
+        try:
+            with open(self.path(f'small/{number}'), 'rb') as file:
+                return file.read()
+        except FileNotFoundError:
+            return None
+
+    def keep_small(self, number, picture):
+        if len(picture) <= SMALL_MOST:
+            os.makedirs(self.path('small'), 0o700, exist_ok=True)
+            save(self.path(f'small/{number}'), picture)
+
     # a few lines per person, and one note on how the owner writes (key "style")
     def note(self, key, name, text):
         if text:
@@ -104,36 +129,77 @@ class Store:
     def note_on(self, key):
         return self.people.get(str(key), {}).get('note', '')
 
-    # the log: one line for each step of a message, so an interruption shows
-    def _read_log(self):
-        since, out = self.now() - KEPT, {}
+    # files that only grow, one entry per line
+    def _lines(self, name):
         try:
-            with open(self.path('sent.jsonl'), encoding='utf-8') as file:
+            with open(self.path(name), encoding='utf-8') as file:
                 for line in file:
                     try:
                         entry = json.loads(line)
                     except ValueError:                          # half a line, from an interrupted write
                         continue
-                    if entry['t'] >= since:
-                        key = entry['batch'], entry['n']
-                        out[key] = out.get(key, {}) | entry
+                    yield entry
         except FileNotFoundError:
             pass
-        return out
 
-    def log(self, **entry):
-        entry = {'t': round(self.now(), 1), **entry}
-        fd = os.open(self.path('sent.jsonl'), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    def _append(self, name, entry):
+        fd = os.open(self.path(name), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, 'a', encoding='utf-8') as file:
             file.write(json.dumps(entry, ensure_ascii=False) + '\n')
             file.flush()
             os.fsync(file.fileno())
+
+    def edited(self, **entry):
+        """The owner changed a text in the form: what it was, and what they made of it."""
+        entry = {'t': round(self.now()), **entry}
+        self._append('edits.jsonl', entry)
+        self.edits.append(entry)
+
+    # the log: one line for each step of a message, so an interruption shows
+    def _read_log(self):
+        out = {}
+        for entry in self._lines('sent.jsonl'):
+            key = entry['batch'], entry['n']
+            out[key] = out.get(key, {}) | entry
+        for key, entry in out.items():
+            self._remember(key, entry)
+        return {key: entry for key, entry in out.items() if self._is_recent(entry)}
+
+    def _is_recent(self, entry):
+        """Whether to keep an entry in memory: neither it nor the time its message is scheduled for is long past."""
+        return max(entry['t'], entry.get('at', 0)) >= self.now() - KEPT
+
+    def log(self, **entry):
+        entry = {'t': round(self.now(), 1), **entry}
+        self._append('sent.jsonl', entry)
         key = entry['batch'], entry['n']
         self._sent[key] = self._sent.get(key, {}) | entry
-        while (oldest := next(iter(self._sent)))[0] != entry['batch'] and self._sent[oldest]['t'] < self.now() - KEPT:
-            del self._sent[oldest]
+        self._remember(key, self._sent[key])
+        for old in [k for k, e in self._sent.items() if not self._is_recent(e)]:
+            del self._sent[old]
 
     def logged(self, hours=24):
-        """The last state of every message from the last hours, oldest first: {(batch, n): entry}."""
-        since = self.now() - hours * 3600
-        return {key: entry for key, entry in self._sent.items() if entry['t'] >= since}
+        """The last state of every message from the last hours, oldest first: {(batch, n): entry}. A scheduled one is included
+        again once its time has come."""
+        now, since = self.now(), self.now() - hours * 3600
+        return {key: e for key, e in self._sent.items() if e['t'] >= since or since <= e.get('at', 0) <= now}
+
+    def waiting(self):
+        """The scheduled messages that Telegram has not sent yet, the next one first."""
+        found = [(key, e) for key, e in self._sent.items() if e.get('state') == 'scheduled' and e['at'] > self.now()]
+        return dict(sorted(found, key=lambda x: x[1]['at']))
+
+    def _remember(self, key, entry):
+        chat, what = entry.get('chat'), entry.get('what')
+        if numbers := entry.get('ids') or [n for n in (entry.get('id'),) if n]:         # `id`: up to version 1.0
+            self._numbers.setdefault(chat, set()).update(numbers)
+        if 'later' in entry:
+            texts = ('',) if what in ('sticker', 'gif') else (entry.get('text', ''), *([''] if what == 'files' else []))
+            self._planned.setdefault(chat, {})[key] = texts, entry['at']
+
+    def ours(self, chat_id, m):
+        """Whether one of the owner's messages was sent from here. A scheduled one gets a new number when Telegram sends it, so
+        it is recognized by its text and its time."""
+        return m.id in self._numbers.get(chat_id, ()) or any(
+            (m.message or '') in texts and (m.from_scheduled or abs(m.date.timestamp() - at) < AROUND)
+            for texts, at in self._planned.get(chat_id, {}).values())

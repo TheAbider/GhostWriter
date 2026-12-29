@@ -1,8 +1,10 @@
-"""Reads the account: chats, messages, search, files, voice messages, stories, sticker packs. Never writes (guard.py enforces that)."""
+"""Reads the account: chats, messages, search, files, voice messages, stories, birthdays, sticker packs. Never writes (guard.py
+enforces that)."""
 import asyncio
 import contextlib
 import dataclasses
 import datetime
+import itertools
 import time
 
 from telethon import errors, functions as f, types as t, utils
@@ -19,7 +21,12 @@ VIDEO_MOST = 48_000_000         # bytes to fetch of a video; a larger one only s
 FILE_MOST = 20_000_000
 HEAR_SECONDS = 60               # spent on voice messages in one call, newest first
 HEAR_LONGEST = 180              # seconds of audio; a longer one is only transcribed when asked for
-BACK_MOST = 1000                # messages to search for the owner's own in a one-on-one chat
+BACK_MOST = 1000                # messages to search for the owner's own, or for those from a time range
+BIRTHDAYS = 6 * 3600            # seconds to reuse the birthdays
+ENDS = 600                      # and what people wrote last (left_on_read)
+EXTRA_MOST, EXTRA_WAIT = 5, 5   # links, and people whose stories are discussed, looked up in one call; seconds for each
+INDEX_WAIT = 20                 # seconds for the list of stickers; after that, the saved one is used
+WHOLE_MOST = 4_000_000          # bytes to fetch of a sticker or GIF that has no small picture of its own
 ARCHIVE = 1                     # Telegram's number for that folder; the others are just views in its apps
 
 
@@ -61,7 +68,8 @@ class Account:
         self._chats, self._chats_at, self._default = {}, -1e9, {}
         self._contacts, self._contacts_at = {}, -1e9
         self._packs, self._lists, self._stories, self._heard, self._wrote = {}, {}, {}, {}, set()
-        self._lock = asyncio.Lock()
+        self._titles, self._ends, self._birthdays = {}, {}, (None, -1e9, [])
+        self._lock, self._of_lock, self._index_lock = asyncio.Lock(), asyncio.Lock(), asyncio.Lock()
 
     async def start(self):
         self.me = await self.client.get_me()
@@ -90,10 +98,12 @@ class Account:
                     contact=bool(getattr(entity, 'contact', False)))
 
     @staticmethod
-    def _marks(chat, raw, archive=False):
+    def _marks(chat, raw):
+        """What the chat's own entry says. Only that tells whether the chat is archived: Telegram's answer for the archive
+        starts with the pinned chats of the main list."""
         chat.unread, chat.mentions, chat.marked = raw.unread_count, raw.unread_mentions_count, bool(raw.unread_mark)
         chat.read_to, chat.top, chat.wrote = raw.read_inbox_max_id, raw.top_message, raw.read_outbox_max_id > 0
-        chat.archived, chat.pinned = archive or raw.folder_id == 1, bool(raw.pinned)
+        chat.archived, chat.pinned = raw.folder_id == ARCHIVE, bool(raw.pinned)
         return chat
 
     async def _muted_by_default(self):
@@ -111,7 +121,7 @@ class Account:
     async def _dialogs(self, folder, limit=None):
         """The chats of one folder, most recently active first."""
         async for d in self.client.iter_dialogs(limit, folder=folder, ignore_migrated=True):
-            chat, raw = self._marks(self._chat(d.entity), d.dialog, folder == ARCHIVE), d.dialog
+            chat, raw = self._marks(self._chat(d.entity), d.dialog), d.dialog
             until = raw.notify_settings.mute_until if raw.notify_settings else None
             kind = 'person' if chat.kind in ('bot', 'self', 'service') else chat.kind
             chat.muted = self._default.get(kind, False) if until is None else self._is_muted(until)
@@ -144,7 +154,7 @@ class Account:
 
     async def has_written(self, chat):
         """Whether the owner ever wrote to this chat."""
-        if not chat.wrote and chat.top and chat.id not in self._wrote and await self._own(chat, 1):
+        if not chat.wrote and chat.top and chat.id not in self._wrote and (await self._own(chat, 1, typed=False))[0]:
             self._wrote.add(chat.id)
         return chat.wrote or chat.id in self._wrote
 
@@ -156,6 +166,26 @@ class Account:
             self._contacts = {u.id: self._chat(u) for u in getattr(found, 'users', []) if not u.is_self}
             self._contacts_at = self.clock()
         return {i: c for i, c in self._contacts.items() if i not in chats}
+
+    async def birthdays(self, tz):
+        """[(Chat, "today" or "tomorrow", the age they are turning, or 0)] for contacts who share their birthday on Telegram.
+        Empty if Telegram doesn't answer: the next call asks again."""
+        today = datetime.datetime.fromtimestamp(self.store.now(), tz).date()
+        day, at, found = self._birthdays
+        if day != today or self.clock() - at > BIRTHDAYS:
+            try:
+                async with asyncio.timeout(10):
+                    answer = await self.client(f.contacts.GetBirthdaysRequest())
+            except (errors.RPCError, TimeoutError):
+                return []
+            users, found = {u.id: u for u in answer.users if not u.is_self}, []
+            for word, then in (('today', today), ('tomorrow', today + datetime.timedelta(days=1))):
+                for c in answer.contacts:
+                    born = c.birthday
+                    if (born.month, born.day) == (then.month, then.day) and c.contact_id in users:
+                        found.append((self._chat(users[c.contact_id]), word, then.year - born.year if born.year else 0))
+            self._birthdays = today, self.clock(), found
+        return [x for x in found if self.shown(x[0])]
 
     def shown(self, chat):
         """Hidden chats, Telegram's own account, and the owner's Saved Messages are never listed or read."""
@@ -198,22 +228,43 @@ class Account:
 
     # messages
 
-    async def messages(self, chat, limit, before=0, mine=False):
-        """The newest messages (or the ones before a given message), oldest first."""
-        if mine:
-            return (await self._own(chat, limit, offset_id=before))[::-1]
-        return [m async for m in self.client.iter_messages(chat.peer, limit=limit, offset_id=before)][::-1]
+    async def messages(self, chat, limit, before=0, mine=False, since=None, until=None):
+        """(The newest messages, or the ones before a given message or from a time range, oldest first; how many of the owner's
+        own were left out because they were drafted here.) `mine`: only what the owner typed themselves."""
+        found, drafted = await self._own(chat, limit, since, until, offset_id=before) if mine else \
+            (await self._walk(chat.peer, limit, since, until, offset_id=before), 0)
+        return found[::-1], drafted
 
-    async def _own(self, chat, limit, **options):
-        """The owner's own messages in a chat, newest first. Telegram can filter for them, but not in a one-on-one chat."""
-        if chat.kind in ('group', 'channel'):
-            return [m async for m in self.client.iter_messages(chat.peer, limit=limit, from_user='me', **options)]
+    async def _walk(self, peer, limit, since=None, until=None, **options):
+        """Messages newest first, down to `since` and before `until`. (If there is a message number too, Telegram ignores the
+        date.)"""
         out = []
-        async for m in self.client.iter_messages(chat.peer, limit=BACK_MOST, **options):
-            out += [m] if m.out else []
+        async for m in self.client.iter_messages(peer, limit=BACK_MOST if until and options.get('offset_id') else limit,
+                                                 offset_date=until, **options):
+            if since and m.date < since:
+                break
+            out += [m] if not until or m.date < until else []
             if len(out) == limit:
                 break
         return out
+
+    async def _own(self, chat, limit, since=None, until=None, typed=True, **options):
+        """(The owner's own messages in a chat, newest first; how many were left out because they were drafted here.) Telegram
+        can filter for the owner's, but not in a one-on-one chat."""
+        options |= {'from_user': 'me'} if chat.kind in ('group', 'channel') else {}
+        out, drafted = [], 0
+        async for m in self.client.iter_messages(chat.peer, limit=BACK_MOST, offset_date=until, **options):
+            if since and m.date < since:
+                break
+            if not m.out or until and m.date >= until:
+                continue
+            if typed and self.store.ours(chat.id, m):
+                drafted += 1
+                continue
+            out.append(m)
+            if len(out) == limit:
+                break
+        return out, drafted
 
     async def by_id(self, chat, ids):
         found = await self.client.get_messages(chat.peer, ids=list(ids))
@@ -223,6 +274,7 @@ class Account:
         """The messages as text: what each one replies to, what is said in it, and where the unread ones start. Voice messages
         are transcribed until this time (on our clock); transcripts made earlier are always included."""
         have, stories = {m.id: m for m in messages}, await self.stories(chat, messages, tz)
+        titles = await self.titles(messages)
         await self._hear_some(messages, until)
         missing = [m.reply_to_msg_id for m in messages if m.reply_to_msg_id and m.reply_to_msg_id not in have]
         if missing:
@@ -236,15 +288,19 @@ class Account:
                 out.append('---- unread from here ----')
                 marked = True
             out.append(view.message(m, tz, self.me.id, have.get(m.reply_to_msg_id), stories.get(m.id, ''),
-                                    self._heard.get(self._sound(m), '')))
+                                    self._heard.get(self._sound(m), ''), self.drafted(chat, m), titles.get(m.id, ())))
         return out
 
-    async def news(self, chat, since, ours=()):
-        """What came into a chat after the message `since`: (how many from others, how many from the owner). In a group somebody
+    def drafted(self, chat, m):
+        """Whether one of the owner's messages was drafted here: they approved it, but the words are not their own."""
+        return bool(m.out) and self.store.ours(chat.id, m)
+
+    async def news(self, chat, since):
+        """What came into a chat after the message `since`: (how many from others, how many the owner typed). In a group somebody
         is always writing, so only the owner's own messages count there."""
         options = {'from_user': 'me'} if chat.kind == 'group' else {}
         found = [m async for m in self.client.iter_messages(chat.peer, limit=20, min_id=since, **options)]
-        found = [m for m in found if m.id not in ours and m.action is None]
+        found = [m for m in found if m.action is None and not self.drafted(chat, m)]
         return sum(not m.out for m in found), sum(bool(m.out) for m in found)
 
     async def skipped(self, chat, low):
@@ -253,13 +309,39 @@ class Account:
             return False
         return any([not m.out async for m in self.client.iter_messages(chat.peer, limit=20, offset_id=low, min_id=chat.read_to)])
 
-    async def search(self, text, chat=None, mine=False, limit=30):
+    async def left_on_read(self, days):
+        """[(Chat, what they wrote since the owner's last message, newest first)]: people who wrote last, whose messages the owner
+        read but answered with neither a message nor a reaction. Newest first. Each one is a request, and Telegram soon asks for
+        a pause when there are many, so the answer is reused for a while as long as nobody wrote there."""
+        since, out = datetime.datetime.fromtimestamp(self.store.now() - days * 86400, datetime.timezone.utc), []
+        for c in (await self.chats(fresh=True)).values():
+            if c.kind != 'person' or c.gone or c.archived or c.is_unread or not c.last or c.last.out or c.last.date < since \
+                    or not self.shown(c) or self._reacted([c.last]):
+                continue
+            top, at, theirs = self._ends.get(c.id, (0, -1e9, []))
+            if top != c.top or self.clock() - at > ENDS:
+                theirs = [m for m in itertools.takewhile(lambda m: not m.out, await self._walk(c.peer, 30)) if m.action is None]
+                self._ends[c.id] = c.top, self.clock(), theirs
+            if theirs and not self._reacted(theirs):
+                out.append((c, theirs))
+        return sorted(out, key=lambda x: x[1][0].date, reverse=True)
+
+    @staticmethod
+    def _reacted(theirs):
+        """Whether the owner reacted to the last of these messages, or to another one after the last one came in."""
+        def of(m, kind):
+            return getattr(m.reactions, kind, None) or []
+        return any(r.chosen_order is not None for r in of(theirs[0], 'results')) \
+            or any(r.my and r.date >= theirs[0].date for m in theirs for r in of(m, 'recent_reactions'))
+
+    async def search(self, text, chat=None, mine=False, limit=30, since=None, until=None):
         if chat:
-            return [(chat, m) for m in (await self._own(chat, limit, search=text) if mine else
-                                        [m async for m in self.client.iter_messages(chat.peer, search=text, limit=limit)])]
+            return [(chat, m) for m in ((await self._own(chat, limit, since, until, search=text))[0] if mine else
+                                        await self._walk(chat.peer, limit, since, until, search=text))]
         out = []
-        async for m in self.client.iter_messages(None, search=text, limit=limit):
-            if m.chat is None or not self.shown(where := self._chat(m.chat)):
+        async for m in self.client.iter_messages(None, search=text, limit=limit, offset_date=until):
+            if m.chat is None or not self.shown(where := self._chat(m.chat)) or since and m.date < since \
+                    or until and m.date >= until:
                 continue
             new = getattr(m.chat, 'migrated_to', None)          # a small group that was upgraded to a large one is hidden along with it
             if new and not self.shown((await self.chats()).get(utils.get_peer_id(new), where)):
@@ -267,7 +349,7 @@ class Account:
             out.append((where, m))
         return out
 
-    # voice messages and stories
+    # voice messages, links, and stories
 
     @staticmethod
     def _sound(m):
@@ -293,18 +375,41 @@ class Account:
                     async with asyncio.timeout(until - self.clock()):
                         await self.hear(m)
 
-    async def _know(self, chat, messages):
-        """Fetches the stories these messages are about, if they are not known yet: one request per person. Only the owner's
-        own and those they replied to or forwarded themselves: any other could count as viewed by them."""
+    async def titles(self, messages):
+        """{message number: the titles of its YouTube links} for messages that came without a preview. Telegram looks them up, as
+        it does for a link somebody types; this server never contacts YouTube."""
+        wanted = {m.id: found for m in reversed(messages) if (found := view.videos(m))}
+        new = list(dict.fromkeys(v for found in wanted.values() for v in found if v not in self._titles))
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(EXTRA_WAIT):
+                await asyncio.gather(*(self._title(v) for v in new[:EXTRA_MOST]))
+        return {n: [self._titles[v] for v in found if self._titles.get(v)] for n, found in wanted.items()}
+
+    async def _title(self, video):
+        for _ in range(2):
+            try:
+                found = await self.client(f.messages.GetWebPagePreviewRequest(f'https://www.youtube.com/watch?v={video}'))
+            except (errors.RPCError, ConnectionError):
+                return
+            page = getattr(found.media, 'webpage', None)
+            if not isinstance(page, t.WebPagePending):
+                self._titles[video] = view.one_line(getattr(page, 'title', ''), 120)
+                return
+            await self.sleep(1.5)                               # Telegram is still fetching the page
+
+    async def _know(self, chat, messages, most=None):
+        """Fetches the stories these messages are about, if they are not known yet: one request per person, for up to `most`
+        people, newest first. Only the owner's own and those they replied to or forwarded themselves: any other could count as
+        viewed by them."""
         wanted = {}
-        for m in messages:
+        for m in reversed(messages):
             whose, number = view.story_of(m) or (None, 0)
             pid = utils.get_peer_id(whose) if whose else 0
             if isinstance(getattr(m.media, 'story', None), t.StoryItem):
                 self._stories[pid, number] = self.clock(), m.media.story        # it came with the message
             elif whose and (m.out or pid == self.me.id) and self.clock() - self._stories.get((pid, number), (-1e9,))[0] > PACKS:
                 wanted.setdefault(pid, (whose, set()))[1].add(number)
-        for pid, (whose, numbers) in wanted.items():
+        for pid, (whose, numbers) in [*wanted.items()][:most]:
             try:
                 peer = t.InputPeerSelf() if pid == self.me.id else chat.peer if pid == chat.id \
                     else await self.client.get_input_entity(whose)
@@ -321,8 +426,11 @@ class Account:
         return self._stories.get((utils.get_peer_id(whose), number), (0, False))[1]
 
     async def stories(self, chat, messages, tz):
-        """{message number: the story it is about, in words}."""
-        await self._know(chat, messages)
+        """{message number: the story it is about, in words}. This never waits long: Telegram soon asks for a pause of a minute
+        when many stories are looked up."""
+        with contextlib.suppress(errors.RPCError, TimeoutError):
+            async with asyncio.timeout(EXTRA_WAIT):
+                await self._know(chat, messages, EXTRA_MOST)
         out = {}
         for m in messages:
             if found := view.story_of(m):
@@ -333,6 +441,19 @@ class Account:
         return out
 
     # files
+
+    async def saved(self, numbers):
+        """{number: message} for these messages in the owner's Saved Messages."""
+        found = await self.client.get_messages(t.InputPeerSelf(), ids=list(numbers))
+        return {m.id: m for m in found if m is not None}
+
+    async def saved_files(self, days, before=0):
+        """(The photos, videos, and files added to Saved Messages in the last `days` days, oldest first; how many other messages
+        there are.)"""
+        since = datetime.datetime.fromtimestamp(self.store.now() - days * 86400, datetime.timezone.utc)
+        found = await self._walk(t.InputPeerSelf(), 100, since, offset_id=before)
+        files = [m for m in found if view.media_kind(m) and not view.once(m)]
+        return files[::-1], len(found) - len(files)
 
     async def picture(self, m, chat=None):
         """(what to do with it, its bytes, a remark) for one message; bytes are None if there is nothing to show."""
@@ -389,6 +510,63 @@ class Account:
 
     # stickers and GIFs
 
+    async def index(self):
+        """[(ref, emoji, number)] of the stickers in all packs, from the list saved in the private folder. Telegram is only asked
+        for the names and checksums of the packs, and for the stickers of a pack that changed. If it doesn't answer in time, the
+        saved list is used; whatever came in by then is saved too, so the next call continues from there."""
+        async with self._index_lock:
+            before = self.store.packs()
+            have, order = {p['id']: p for p in before}, [p['id'] for p in before]
+            try:
+                async with asyncio.timeout(INDEX_WAIT):
+                    packs = await self.packs()
+                    order = [p.id for p in packs]
+                    for pack in packs:
+                        if have.get(pack.id, {}).get('hash') != pack.hash:
+                            self._packs.pop(pack.id, None)
+                            have[pack.id] = {'id': pack.id, 'hash': pack.hash, 'short': pack.short_name,
+                                             'stickers': [[str(d.id), emoji] for _, emoji, d in await self._of(pack)]}
+            except (TimeoutError, ConnectionError, errors.RPCError) as e:
+                if not have or isinstance(e, (errors.UnauthorizedError, errors.AuthKeyError)):
+                    raise
+                print(f'stickers: Telegram did not list them all ({type(e).__name__}), using the saved list', flush=True)
+            now = [have[i] for i in order if i in have]
+            if now != before:
+                self.store.keep_packs(now)
+            return [(f'{p["short"]}/{n}', emoji, number) for p in now for n, (number, emoji) in enumerate(p['stickers'], 1)]
+
+    async def small(self, ref, number):
+        """The small picture of a sticker or GIF, from the private folder once it was fetched. b'' if nothing here can draw
+        it."""
+        if picture := self.store.small(number):
+            return picture
+        d = await (self.gif(ref) if ref == f'gif/{number}' else self.sticker(ref))
+        if str(d.id) != number:                                 # the pack was just changed
+            return b''
+        if d.thumbs:
+            picture = await self.client.download_media(d, file=bytes, thumb=-1)
+        elif d.mime_type != 'application/x-tgsticker' and d.size <= WHOLE_MOST:
+            picture = await self.client.download_media(d, file=bytes)
+        if picture:
+            self.store.keep_small(number, picture)
+        return picture or b''
+
+    async def prepare(self):
+        """Fetch the small pictures of all stickers and GIFs that can be sent and are not here yet, slowly, one by one, so a
+        search doesn't have to wait for them. Returns (how many came, how many failed)."""
+        came = failed = 0
+        for ref, number in [(r, n) for r, _, n in await self.index()] + [(r, str(d.id)) for r, d in (await self.gifs()).items()]:
+            if self.rules and self.rules.shows(self.store.labels(), number) is not None and not self.store.small(number):
+                try:
+                    async with asyncio.timeout(30):
+                        came += bool(await self.small(ref, number))
+                except (Unknown, TimeoutError, ConnectionError, errors.RPCError):
+                    failed += 1
+                    if failed == 5:                             # Telegram has had enough, or isn't there: try another day
+                        break
+                await self.sleep(0.4)
+        return came, failed
+
     async def packs(self):
         """The owner's sticker packs, in their own order: [StickerSet]."""
         return list(getattr(await self._list(f.messages.GetAllStickersRequest), 'sets', []))
@@ -403,23 +581,20 @@ class Account:
 
     async def _of(self, pack):
         """[(ref, emoji, document)] of one pack, numbered from 1 in Telegram's order."""
-        at, stickers = self._packs.get(pack.id, (-1e9, []))
-        if self.clock() - at > PACKS:
-            found = await self.client(f.messages.GetStickerSetRequest(
-                t.InputStickerSetID(pack.id, pack.access_hash), hash=0))
-            stickers = [(f'{pack.short_name}/{n}', self._emoji(d), d) for n, d in enumerate(found.documents, 1)]
-            self._packs[pack.id] = self.clock(), stickers
-        return stickers
+        async with self._of_lock:                               # thirty pictures from one pack only ask for it once
+            at, stickers = self._packs.get(pack.id, (-1e9, []))
+            if self.clock() - at > PACKS:
+                found = await self.client(f.messages.GetStickerSetRequest(
+                    t.InputStickerSetID(pack.id, pack.access_hash), hash=0))
+                stickers = [(f'{pack.short_name}/{n}', self._emoji(d), d) for n, d in enumerate(found.documents, 1)]
+                self._packs[pack.id] = self.clock(), stickers
+            return stickers
 
     async def pack(self, short_name):
         for pack in await self.packs():
             if pack.short_name.casefold() == short_name.casefold():
                 return await self._of(pack)
         raise Unknown(f'"{view.one_line(short_name)}" is not one of the owner\'s sticker packs')
-
-    async def all_packs(self):
-        """The stickers of every pack. The first call asks Telegram once per pack."""
-        return [s for pack in await self.packs() for s in await self._of(pack)]
 
     @staticmethod
     def _emoji(document):

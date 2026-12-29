@@ -7,6 +7,7 @@ No network, no account.
 import datetime
 import inspect
 import types as pytypes
+import zlib
 
 from telethon import TelegramClient, errors, functions as f, types as t, utils
 from telethon.extensions import BinaryReader
@@ -48,6 +49,9 @@ class Telegram:
         self.entities, self.rows, self.history = {}, {}, {}
         self.contacts, self.packs, self.gifs, self.stories = [], {}, [], {}
         self.muted_default = {}
+        self.born = {}                          # {person: (day, month) or (day, month, year)}
+        self.pages = {}                         # {link: [its title, or None while Telegram is still fetching the page]}
+        self.later, self.waits = {}, 0          # the scheduled messages of each chat, with numbers of their own
         self.last = 5000
         self.authorized = True
         self.me = person(ME, 'Owner', username='owner', is_self=True)
@@ -84,6 +88,10 @@ class Telegram:
         self.history[pid].append(m)
         return m
 
+    def due(self, pid):
+        """The time of what is scheduled in a chat has come: it is sent, and gets a new number."""
+        return [self.say(pid, m.message, out=True, date=m.date, from_scheduled=True) for m in self.later.pop(pid, [])]
+
     # the connection
 
     def client(self, cls):
@@ -101,8 +109,9 @@ class Telegram:
             if not self.authorized and type(r) not in guard.SIGNING:
                 raise errors.AuthKeyUnregisteredError(r)
             if self.wrong and self.wrong[0][0] == name:
-                e = self.wrong.pop(0)[1]
-                raise e(r) if isinstance(e, type) and issubclass(e, errors.RPCError) else e
+                e = self.wrong.pop(0)[1]                        # None: this one still works
+                if e is not None:
+                    raise e(r) if isinstance(e, type) and issubclass(e, errors.RPCError) else e
             bytes(r)
             result = getattr(self, name)(r)
             if inspect.isawaitable(result):
@@ -148,12 +157,13 @@ class Telegram:
             x, found = self.rows[pid], self.history[pid]
             dialogs.append(t.Dialog(utils.get_peer(pid), found[-1].id if found else 0, x.read_to, int(x.known), x.unread, x.mentions,
                                     0, 0, t.PeerNotifySettings(mute_until=x.until), pinned=x.pinned,
-                                    unread_mark=x.marked, folder_id=1 if x.archived else None))
+                                    unread_mark=x.marked, folder_id=1 if x.archived else 0 if x.pinned else None))
             messages += found[-1:]
         return dict(dialogs=dialogs, messages=messages, **self.everybody())
 
     def GetDialogsRequest(self, r):
-        return tl.messages.Dialogs(**self._dialogs([p for p, x in self.rows.items() if x.archived == bool(r.folder_id)]))
+        """Like the real one: the answer for the archive includes the pinned chats of the main list, without a folder."""
+        return tl.messages.Dialogs(**self._dialogs([p for p, x in self.rows.items() if x.archived == bool(r.folder_id) or r.folder_id and x.pinned]))
 
     def GetPeerDialogsRequest(self, r):
         return tl.messages.PeerDialogs(**self._dialogs([p for p in (self.pid(x.peer) for x in r.peers) if p in self.rows]),
@@ -162,6 +172,24 @@ class Telegram:
     def GetStoriesByIDRequest(self, r):
         return tl.stories.Stories(1, [s for s in self.stories.get(self.pid(r.peer), []) if s.id in r.id], **self.everybody())
 
+    def GetBirthdaysRequest(self, r):
+        """Like the real one, the birthdays around today: the test sets the days."""
+        return tl.contacts.ContactBirthdays([t.ContactBirthday(i, t.Birthday(*day)) for i, day in self.born.items()],
+                                            [self.entities[i] for i in self.born])
+
+    def GetWebPagePreviewRequest(self, r):
+        titles = self.pages.get(r.message, [''])
+        title = titles.pop(0) if len(titles) > 1 else titles[0]
+        return tl.messages.WebPagePreview(t.MessageMediaWebPage(
+            t.WebPagePending(1, NOW) if title is None else t.WebPage(1, r.message, r.message, 0, title=title) if title
+            else t.WebPageEmpty(1)), [], [])
+
+    @staticmethod
+    def _before(r, found):
+        """The ones before a message number, or if none was given, up to a time."""
+        until = getattr(r, 'offset_date', None) or getattr(r, 'max_date', None)
+        return [m for m in found if (m.id < r.offset_id if r.offset_id else not until or m.date <= until)]
+
     def _messages(self, found, limit=None):
         """A page of them, marked as a slice if there are more."""
         if limit and len(found) > limit:
@@ -169,19 +197,18 @@ class Telegram:
         return tl.messages.Messages(found, topics=[], **self.everybody())
 
     def GetHistoryRequest(self, r):
-        found = [m for m in reversed(self.history.get(self.pid(r.peer), [])) if not r.offset_id or m.id < r.offset_id]
-        return self._messages(found, r.limit)
+        return self._messages(self._before(r, reversed(self.history.get(self.pid(r.peer), []))), r.limit)
 
     def SearchRequest(self, r):
         """`from_id` only works in groups: in a one-on-one chat Telegram ignores it."""
         pid = self.pid(r.peer)
         found = [m for m in reversed(self.history.get(pid, [])) if r.q.lower() in (m.message or '').lower()
-                 and (r.from_id is None or pid > 0 or m.out) and (not r.offset_id or m.id < r.offset_id)]
-        return self._messages(found, r.limit)
+                 and (r.from_id is None or pid > 0 or m.out)]
+        return self._messages(self._before(r, found), r.limit)
 
     def SearchGlobalRequest(self, r):
         found = [m for h in self.history.values() for m in h if r.q.lower() in (m.message or '').lower()]
-        return self._messages(sorted(found, key=lambda m: -m.id)[:r.limit])
+        return self._messages(self._before(r, sorted(found, key=lambda m: -m.id))[:r.limit])
 
     def _by_id(self, ids, pid=None):
         have = {m.id: m for p, h in self.history.items() for m in h if pid in (None, p)}
@@ -190,13 +217,17 @@ class Telegram:
     def GetMessagesRequest(self, r):
         return self._by_id(r.id, utils.get_peer_id(r.channel) if hasattr(r, 'channel') else None)
 
+    def _set(self, n):
+        """A pack without its stickers; its checksum changes with them."""
+        key, docs = list(self.packs.items())[n - 1]
+        return t.StickerSet(n, n, key.title(), key, len(docs), zlib.crc32(repr([d.id for d in docs]).encode()) >> 1)
+
     def GetAllStickersRequest(self, r):
-        return tl.messages.AllStickers(0, [t.StickerSet(n, n, k.title(), k, len(d), 0)
-                                           for n, (k, d) in enumerate(self.packs.items(), 1)])
+        return tl.messages.AllStickers(0, [self._set(n) for n in range(1, len(self.packs) + 1)])
 
     def GetStickerSetRequest(self, r):
-        key = list(self.packs)[r.stickerset.id - 1]
-        return tl.messages.StickerSet(t.StickerSet(r.stickerset.id, 1, key, key, 1, 0), [], [], self.packs[key])
+        found = self._set(r.stickerset.id)
+        return tl.messages.StickerSet(found, [], [], self.packs[found.short_name])
 
     def GetSavedGifsRequest(self, r):
         return tl.messages.SavedGifs(0, self.gifs)
@@ -207,23 +238,42 @@ class Telegram:
 
     # writing
 
-    def _new(self, r, **more):
-        pid = self.pid(r.peer)
+    def _new(self, r, *parts):
+        """What is sent, each part as (its random number, its text), or scheduled if it has a time."""
+        pid, to, news = self.pid(r.peer), r.reply_to, []
         self.entities.setdefault(pid, self.me)
         self.history.setdefault(pid, [])
-        m = self.say(pid, out=True, **more)
-        kind = t.UpdateNewChannelMessage if isinstance(m.peer_id, t.PeerChannel) else t.UpdateNewMessage
-        return t.Updates([t.UpdateMessageID(m.id, r.random_id), kind(m, 1, 1)], date=NOW, seq=1, **self.everybody())
+        for number, text in parts:
+            if r.schedule_date:
+                self.waits += 1
+                m = t.Message(id=self.waits, peer_id=utils.get_peer(pid), date=r.schedule_date, message=text, out=True)
+                self.later.setdefault(pid, []).append(m)
+                news += [t.UpdateMessageID(m.id, number), t.UpdateNewScheduledMessage(m)]
+                continue
+            m = self.say(pid, text, out=True, reply_to=to and t.MessageReplyHeader(reply_to_msg_id=to.reply_to_msg_id))
+            kind = t.UpdateNewChannelMessage if isinstance(m.peer_id, t.PeerChannel) else t.UpdateNewMessage
+            news += [t.UpdateMessageID(m.id, number), kind(m, 1, 1)]
+        return t.Updates(news, date=NOW, seq=1, **self.everybody())
 
     def SendMessageRequest(self, r):
-        found = self._new(r, text=r.message, reply_to=t.MessageReplyHeader(reply_to_msg_id=r.reply_to.reply_to_msg_id)
-                          if r.reply_to else None)
-        if isinstance(r.peer, (t.InputPeerUser, t.InputPeerSelf)):          # the short form Telegram uses for a person
-            return t.UpdateShortSentMessage(id=self.last, pts=1, pts_count=1, date=NOW, out=True)
+        found = self._new(r, (r.random_id, r.message))
+        if isinstance(r.peer, (t.InputPeerUser, t.InputPeerSelf)) and not r.schedule_date:
+            return t.UpdateShortSentMessage(id=self.last, pts=1, pts_count=1, date=NOW, out=True)   # Telegram's short form for a person
         return found
 
     def SendMediaRequest(self, r):
-        return self._new(r, text=r.message)
+        return self._new(r, (r.random_id, r.message))
+
+    def SendMultiMediaRequest(self, r):
+        return self._new(r, *((x.random_id, x.message) for x in r.multi_media))
+
+    def DeleteScheduledMessagesRequest(self, r):
+        pid = self.pid(r.peer)
+        have = self.later.get(pid, [])
+        if not {m.id for m in have} & set(r.id):
+            raise errors.MessageIdInvalidError(r)
+        self.later[pid] = [m for m in have if m.id not in r.id]
+        return t.Updates([t.UpdateDeleteScheduledMessages(utils.get_peer(pid), r.id)], [], [], NOW, 1)
 
     def EditMessageRequest(self, r):
         m = next(m for m in self.history[self.pid(r.peer)] if m.id == r.id)

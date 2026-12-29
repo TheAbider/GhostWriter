@@ -1,14 +1,19 @@
-"""Sending: a batch of messages is checked as a whole, shown to the owner as a form, and then sent slowly.
+"""Sending: a batch of messages is checked, shown to the owner as a form, and then sent slowly.
 
-  examine   checks every message against the owner's rules; a single problem stops the whole batch
-  form      what the client shows the owner: a checkbox per message, with its exact text and who gets it
-  answered  what the owner checked. A checkbox only counts for exactly what it showed, and a form works only once
+  examine   checks every message against the owner's rules. One that can't be sent is left out and named, the rest go on
+  form      what the client shows the owner: a checkbox per message with its exact text and who gets it, and a field below it to
+            change that text
+  answered  what the owner checked. A checkbox only counts for exactly what it showed, and a form can be approved only once
+  closed    a form without an approval is kept for half an hour, so it can be shown again
   add       puts those messages in the queue; the worker sends them at a human pace
   worker    looks at each chat again right before sending. If the person wrote in the meantime, or the owner did, or the
             message being answered was changed, that message is held back. A chat is marked as read only after its answer
             was sent, only up to the last message read here, and not at all if it has older unread messages that were
             never shown. A message that broke off while being sent is never sent twice, and nothing is sent more than an
             hour after approval.
+
+A message with a time of its own (send_at) is handed to Telegram right after approval, and Telegram sends it at that time, even
+when this server is off. Until then the owner can see it in their own app under Scheduled Messages.
 """
 import asyncio
 import dataclasses
@@ -21,61 +26,90 @@ import secrets
 import time
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
-from telethon import errors, functions as f, types as t
+from telethon import errors, functions as f, types as t, utils
 
 from . import guard, view
-from .rules import why_not
+from .account import Unknown
+from .rules import BadTime, why_not
 
-FORM_MOST = 22_000                      # characters in a whole form: clients accept 32 KB and more, everything around it included
+FORM_MOST = 22_000                      # bytes in a whole form: clients accept 32 KB and more, everything around it included
 SEND_MOST = 60                          # seconds for one message, including the checks before it
 STALE = 3600                            # seconds an approval is good for
+KEPT_FOR = 1800                         # seconds a form without an approval can be shown again
+BY_ITSELF = 2                           # seconds: an answer that comes faster was given by the client, not by a person
+TEXT_MOST, CAPTION_MOST = 4096, 1024    # Telegram's limits in characters, the second one for text under a photo or file
+YEAR = 365 * 86400
+WORDS = ('text', 'edit', 'files')       # what has a text the owner can change in the form
+NEW = ('text', 'files', 'sticker', 'gif')
+ALBUMS = ({'photo', 'video'}, {'image', 'file'}, {'audio'})     # what Telegram allows in one album
+BREAK = '\u23ce'                        # stands for a line break in a text field, since a client may only show one line
 LINK = re.compile(r'(?i)\b(?:https?://|www\.|t\.me/|[a-z0-9-]+\.(?:com|net|org|io|gg|me|co|ru|xyz|link|app|dev)\b)')
-DONE = {'sent', 'held', 'failed', 'unknown', 'stopped'}
-STARTED = {'queued', 'sending', 'sent', 'unknown'}          # what counts toward the daily limits
+DONE = {'sent', 'scheduled', 'held', 'failed', 'unknown', 'stopped', 'taken back'}
+STARTED = {'queued', 'sending', 'sent', 'scheduled', 'unknown'}     # what counts toward the daily limits
 
 
 class Refused(Exception):
-    """Why a batch was refused, one line per problem."""
+    """Why a message, or a whole batch, was refused."""
 
 
 class Outgoing(BaseModel):
-    """One message of a batch: exactly one of text, sticker, gif, reaction, or mark_read."""
+    """One message of a batch: exactly one of text, files, sticker, gif, reaction, or mark_read. Files can have a text too."""
     model_config = ConfigDict(extra='forbid')
     chat: int = Field(description='the chat id, as shown by inbox, read_chats, and find_chat')
     to: str = Field(description='the name of the chat exactly as shown there; it has to match the id')
-    text: str | None = Field(None, description='the exact text; with edit, the new text')
+    text: str | None = Field(None, description='the exact text; with files, the caption; with edit, the new text')
+    files: list[int] | None = Field(None, description='photos, videos, or files from the owner\'s Saved Messages, by the '
+                                    'numbers saved_files shows. They are sent as new messages, several as one album')
+    shows: str | None = Field(None, description='with files: what they show, in a few words, because the owner\'s form has no '
+                              'pictures')
     sticker: str | None = Field(None, description='a sticker as "pack/number", as shown by the stickers tool')
     gif: str | None = Field(None, description='a saved GIF as "gif/number", as shown by the saved_gifs tool')
     reaction: str | None = Field(None, description='one emoji to react with; reply_to is the message it goes on')
     mark_read: bool = Field(False, description='true: send nothing, just mark the chat as read up to where it was read here')
-    reply_to: int | None = Field(None, description='the number of the message this replies to, without the #')
+    reply_to: int | None = Field(None, description='sends it as a direct reply to this message: its number, without the #')
+    quote: str | None = Field(None, description='with reply_to: the part of that message to quote, word for word')
     edit: int | None = Field(None, description="the number of one of the owner's own messages, to be replaced with text")
+    send_at: str | None = Field(None, description='when to send it, in the owner\'s timezone, like "2026-12-31 23:59". Without '
+                                'it: right after approval')
+    silent: bool = Field(False, description='true: it arrives without a sound')
     first: bool = Field(False, description='true if nobody has ever written in this chat')
+    archived: bool = Field(False, description='true only if the owner asked to write to exactly this archived chat')
 
 
 @dataclasses.dataclass
 class Item:
     n: int
     chat: object
-    what: str                           # text, edit, sticker, gif, reaction, read
+    what: str                           # text, files, edit, sticker, gif, reaction, read
     text: str = ''
     ref: str = ''
-    document: object = None
+    media: list = dataclasses.field(default_factory=list)       # the photos and documents to send
+    numbers: tuple = ()                 # files: their message numbers in Saved Messages
+    shows: str = ''                     # files: what they are, in words
     marks: tuple = ()                   # what the owner should know about who gets it
     reply_to: int | None = None
     quoted: str = ''
+    quote: str = ''                     # the part of it that Telegram shows above the reply
     about: str = ''                     # the full message it answers or edits, as it was at that time
+    at: float = 0                       # when to send it, if not right away
+    when: str = ''                      # the same in the owner's timezone
+    silent: bool = False
+    archived: bool = False              # the owner asked for this chat, even though it is archived
     seen: tuple = (0, 0)                # the newest and the oldest message of the chat read here by then
+    before: str = ''                    # the draft, if the owner changed it in the form
     state: str = 'queued'
     why: str = ''
-    id: int = 0
+    ids: list = dataclasses.field(default_factory=list)         # the numbers Telegram gave it
 
     def label(self):
-        """What the owner reads before approving."""
-        name = view.named(self.chat.name) + (f' ({", ".join(self.marks)})' if self.marks else '')
-        on = f' (replying to "{self.quoted}")' if self.quoted else ''
+        """What the owner reads before approving. How it is sent comes first, where no name and no text can imitate it."""
+        how = ', '.join(x for x in (self.when and f'sends {self.when}', self.silent and 'no sound') if x)
+        name = (f'[{how}] ' if how else '') + view.named(self.chat.name) \
+            + (f' ({", ".join(self.marks)})' if self.marks else '')
+        on = f' (replying to "{view.one_line(self.quote, 160) or self.quoted}")' if self.quoted else ''
         return {
             'text': f'{name}{on}: {self.text}',
+            'files': f'{name}{on}: {self.shows}' + (f', with the text: {self.text}' if self.text else ''),
             'edit': f'{name}, change "{self.quoted}" to: {self.text}',
             'sticker': f'{name}{on}: sticker {self.text}',
             'gif': f'{name}{on}: GIF {self.text}',
@@ -86,9 +120,23 @@ class Item:
     def box(self, once):
         """The name of its checkbox in the form. It covers everything that is sent or answered, whether the label shows it or
         not, so an approval is good for exactly this and nothing else."""
-        whole = json.dumps([once, self.chat.id, self.what, self.text, self.ref, str(getattr(self.document, 'id', '')),
-                            self.reply_to, self.about, self.seen, self.label()])
+        whole = json.dumps([once, self.chat.id, self.what, self.text, self.ref, [m.id for m in self.media], self.numbers,
+                            self.reply_to, self.quote, self.about, self.at, self.silent, self.archived, self.seen, self.label()])
         return f'm{self.n}_{hashlib.sha256(whole.encode()).hexdigest()[:12]}'
+
+    def same(self):
+        """What it is for the person who gets it. A repeated batch is recognized by this."""
+        return self.chat.id, self.what, self.before or self.text, self.ref, self.numbers, self.reply_to, self.at
+
+
+@dataclasses.dataclass
+class Shown:
+    """A form as the owner got it."""
+    number: int
+    messages: list
+    once: str                           # a secret in the names of its checkboxes: an approval only fits this one form
+    at: float                           # when it was shown, or closed
+    open: bool = True                   # it was shown and has no answer yet
 
 
 @dataclasses.dataclass
@@ -106,7 +154,7 @@ class Outbox:
         self.rules = rules                              # a function that returns the current rules, or None
         self.now, self.sleep, self.between = now, sleep, between
         self.queue, self.batches, self.task = asyncio.Queue(), {}, None
-        self.shown = {}                                 # forms the owner has not answered yet: {key: (a secret, when)}
+        self.forms, self.count = {}, 0                  # {key: Shown} without an approval, and how many there have been
         self._after_a_stop()
 
     def _after_a_stop(self):
@@ -120,8 +168,8 @@ class Outbox:
     # before approval
 
     async def examine(self, messages):
-        """[Item] for a batch that can be shown to the owner, or Refused with every problem in it."""
-        rules, wrong, items = self.rules(), [], []
+        """([Item], [what is left out and why]) for a batch that can be shown to the owner. Refused if nothing in it can."""
+        rules, left, items = self.rules(), [], []
         if rules is None:
             raise Refused('the rules file can\'t be read, so nothing is sent')
         if not self.account.me:
@@ -136,55 +184,70 @@ class Outbox:
             try:
                 items.append(await self._one(n, m, rules))
             except (Refused, LookupError) as e:
-                wrong.append(f'message {n} ({view.one_line(m.to, 40)}): {e}')
-        if not wrong:
-            wrong = self._over(items, rules)
-        if not wrong and sum(len(i.label()) for i in items) + 120 * len(items) > FORM_MOST:
-            wrong = ['the batch is too long for one form: split it in two']
-        if wrong:
-            raise Refused('\n'.join(wrong))
-        return items
+                left.append((n, m.to, str(e)))
+            except (errors.BadRequestError, errors.ForbiddenError) as e:        # Telegram doesn't let the owner in there
+                left.append((n, m.to, self._plain(e)))
+            except ValueError:                                                  # the library has no address for it
+                left.append((n, m.to, 'this chat can\'t be reached'))
+        for r in self.batches.values():
+            if items and any(i.state in STARTED for i in r.items) and self.now() - r.made < 1800 \
+                    and [i.same() for i in items] == [i.same() for i in r.items]:
+                raise Refused(f'this exact batch is already being sent as {r.id}')
+        items = self._fitting(items, rules, left)
+        left = [f'message {n} ({view.one_line(to, 40)}): {why}' for n, to, why in sorted(left)]
+        if not items:
+            raise Refused('\n'.join(left))
+        return items, left
 
     async def _one(self, n, m, rules):
-        from .account import Unknown
-        kinds = [k for k in ('text', 'sticker', 'gif', 'reaction', 'mark_read') if getattr(m, k)]
-        if len(kinds) != 1:
-            raise Refused('it needs exactly one of text, sticker, gif, reaction, mark_read')
+        kinds = [k for k in ('files', 'text', 'sticker', 'gif', 'reaction', 'mark_read') if getattr(m, k)]
+        if len(kinds) != 1 and kinds != ['files', 'text']:
+            raise Refused('it needs exactly one of text, files, sticker, gif, reaction, mark_read')
         what = {'mark_read': 'read'}.get(kinds[0], kinds[0])
         if m.edit is not None:
             if what != 'text' or m.reply_to is not None:
                 raise Refused('an edit can only have text')
             what = 'edit'
+        if m.send_at and what not in NEW:
+            raise Refused('only a text, files, a sticker, or a GIF can be scheduled')
+        if m.quote and (m.reply_to is None or what not in NEW):
+            raise Refused('a quote needs reply_to, the message it comes from')
         try:
             chat = await self.account.find(m.chat)
         except Unknown as e:
             raise Refused(str(e)) from None
         if ' '.join(m.to.split()).strip('"').casefold() != chat.name.casefold():
             raise Refused(f'chat {m.chat} is "{chat.name}", not "{view.one_line(m.to, 48)}"')
-        why = why_not(rules, chat)
+        why = why_not(rules, chat, m.archived)
         if why:
             raise Refused(why)
-        item = Item(n, chat, what, reply_to=m.reply_to)
+        item = Item(n, chat, what, reply_to=m.reply_to, archived=m.archived and chat.archived, silent=m.silent and what in NEW)
+        if m.send_at:
+            item.at = self._at(m.send_at, rules)
+            item.when = self._time(item.at)
         if chat.kind != 'self':
             item.marks, item.seen = await self._marks(chat), self._read(chat, rules)
-            if what in ('text', 'sticker', 'gif') and chat.kind == 'person' and m.first != (chat.top == 0):
+            if what in NEW and chat.kind == 'person' and m.first != (chat.top == 0):
                 raise Refused('nobody has ever written in this chat: set "first": true' if chat.top == 0
                               else 'this is not the first message in this chat')
         if what in ('text', 'edit'):
             item.text = self._text(m.text, rules)
+        elif what == 'files':
+            item.text = self._text(m.text or '', rules, CAPTION_MOST)
+            item.numbers = tuple(m.files)
+            item.media, item.shows = await self._files(m.files, m.shows)
         elif what in ('sticker', 'gif'):
             item.ref = view.one_line(m.sticker or m.gif)
             try:
-                item.document = await (self.account.sticker(m.sticker) if m.sticker else self.account.gif(m.gif))
+                document = await (self.account.sticker(m.sticker) if m.sticker else self.account.gif(m.gif))
             except Unknown as e:
                 raise Refused(str(e)) from None
-            number = str(item.document.id)
-            shows = rules.shows(self.store.labels(), number)
+            shows = rules.shows(self.store.labels(), document.id)
             if shows is None:
                 raise Refused(f'{item.ref} is not one that can be sent')
-            if not self.store.has_looked(number):
+            if not self.store.has_looked(str(document.id)):
                 raise Refused(f'look at {item.ref} first')
-            item.text = f'{self.account._emoji(item.document)} ({shows or item.ref})'.strip()
+            item.media, item.text = [document], f'{self.account._emoji(document)} ({shows or item.ref})'.strip()
         elif what == 'reaction':
             item.text = m.reaction.strip()
             if not item.text or len(item.text) > 8 or any(c.isalnum() or c.isspace() for c in item.text):
@@ -201,6 +264,10 @@ class Outbox:
             item.reply_to, item.quoted, item.about = about, view.quoted(found), view.mark(found)
             if what == 'edit':
                 self._editable(found)
+            if m.quote:                                         # Telegram wants it exactly as it was written
+                item.quote = m.quote.strip()
+                if not item.quote or item.quote not in (found.message or '') or view.length(item.quote) > CAPTION_MOST:
+                    raise Refused(f'#{about} does not say "{view.one_line(m.quote)}"')
         return item
 
     async def _marks(self, chat):
@@ -210,7 +277,7 @@ class Outbox:
         new = chat.kind == 'person' and not await self.account.has_written(chat)
         twin = any(c.id != chat.id and view.alike(c.name, chat.name) for c in everybody)
         return (*([f'@{chat.username}' if chat.username else f'{chat.kind} {chat.id}'] if new or twin else []),
-                *(['you have never messaged them'] if new else []))
+                *(['you have never messaged them'] if new else []), *(['archived'] if chat.archived else []))
 
     def _read(self, chat, rules):
         """What was read of the chat here: (the newest message, the oldest one with nothing skipped in between)."""
@@ -219,14 +286,48 @@ class Outbox:
             raise Refused('read the chat first, then answer')
         return top, low
 
-    def _text(self, text, rules):
+    def _at(self, text, rules):
+        """The time a scheduled message is sent."""
+        try:
+            at = rules.moment(text).timestamp()
+        except BadTime as e:
+            raise Refused(str(e)) from None
+        if ':' not in text:
+            raise Refused('send_at needs a time of day too, like "2026-12-31 23:59"')
+        if not self.now() + 60 <= at <= self.now() + YEAR:
+            raise Refused(f'{self._time(at)} is not between a minute and a year from now')
+        return at
+
+    async def _files(self, numbers, shows):
+        """([photo or document], what they are in words) for these messages in the owner's Saved Messages."""
+        shows = view.one_line(shows, 120)
+        if not shows:
+            raise Refused('say in "shows" what the files show: the owner\'s form has no pictures')
+        if len(numbers) > 10 or len(set(numbers)) < len(numbers):
+            raise Refused('an album can have up to ten files, each of them once')
+        have, kinds = await self.account.saved(numbers), []
+        for n in numbers:
+            kind = view.media_kind(have[n]) if n in have and not view.once(have[n]) else ''
+            if not kind:
+                raise Refused(f'there is no photo, video, or file #{n} in Saved Messages: saved_files shows what is there')
+            if kind in ('sticker', 'gif') and self.store.labels().get(str(have[n].document.id)) == '':
+                raise Refused(f'#{n} in Saved Messages is one that is never sent')
+            if not self.store.has_looked(f'saved/{n}'):
+                raise Refused(f'look at #{n} with saved_files first')
+            kinds.append(kind)
+        if len(kinds) > 1 and not any(set(kinds) <= together for together in ALBUMS):
+            raise Refused('an album can have photos and videos, or files, or music: send the others separately')
+        what = view.describe(have[numbers[0]])[1:-1] if len(numbers) == 1 else f'album of {len(numbers)}'
+        return [have[n].photo or have[n].document for n in numbers], f'{what} ({shows})'
+
+    def _text(self, text, rules, most=TEXT_MOST):
         out = view.tidy(text)
         if out != view.clean(out):
             raise Refused('the text has invisible characters in it')
         if word := view.disguised(out):
             raise Refused(f'"{view.one_line(word, 40)}" has look-alike letters from another alphabet')
-        if len(out.encode('utf-16-le')) // 2 > 4096:
-            raise Refused('the text is longer than Telegram\'s limit of 4096 characters')
+        if view.length(out) > most:
+            raise Refused(f'the text is longer than Telegram\'s limit of {most} characters' + ' for a caption' * (most < TEXT_MOST))
         for piece in rules.refuse:
             if piece in out:
                 raise Refused(f'the owner never writes "{piece}"')
@@ -241,37 +342,49 @@ class Outbox:
         if age > datetime.timedelta(hours=47):
             raise Refused(f'#{m.id} is older than the two days Telegram allows for edits')
 
-    def _over(self, items, rules):
-        """The daily limits, and sending the same thing twice."""
-        limits, wrong = rules.limits, []
+    def _fitting(self, items, rules, left):
+        """The items that stay within the daily limits, don't repeat something, and fit in one form. Once the form is full,
+        everything after that waits too: a second message is never sent before the first."""
+        limits, out, same, room = rules.limits, [], {}, FORM_MOST
         past = [e for e in self.store.logged().values() if e.get('state') in STARTED and e.get('what') != 'read']
-        new = [i for i in items if i.what != 'read']
-        if len(past) + len(new) > limits['day']:
-            wrong.append(f'the daily limit is {limits["day"]} messages, and {len(past)} have been sent')
-        firsts = sum(bool(e.get('first')) for e in past) + sum(self._is_first(i) for i in new)
-        if firsts > limits['first_day']:
-            wrong.append(f'more than {limits["first_day"]} first messages to new people in a day looks like spam')
-        links = sum(bool(LINK.search(e.get('text', ''))) for e in past) + sum(bool(LINK.search(i.text)) for i in new)
-        if links > limits['links_day']:
-            wrong.append(f'more than {limits["links_day"]} messages with a link in a day looks like spam')
-        same = {}
-        for chat, text in ([(e['chat'], e.get('text', '')) for e in past if e.get('what') == 'text']
-                           + [(i.chat.id, i.text) for i in new if i.what == 'text']):
-            text = ' '.join(text.casefold().split())
-            if len(text) > 20:
-                same.setdefault(text, []).append(chat)
-        for i in new:
-            chats = same.get(' '.join(i.text.casefold().split()), []) if i.what == 'text' else []
-            if chats.count(i.chat.id) > 1:
-                wrong.append(f'message {i.n} ({i.chat.name}): the same text was already sent to this chat within a day')
-            elif len(set(chats)) > limits['same_text']:
-                wrong.append(f'message {i.n}: the same text to more than {limits["same_text"]} chats looks like spam')
-        whole = [(i.chat.id, i.what, i.text, i.ref, i.reply_to) for i in items]
-        for r in self.batches.values():
-            if any(i.state in STARTED for i in r.items) and self.now() - r.made < 1800 \
-                    and whole == [(i.chat.id, i.what, i.text, i.ref, i.reply_to) for i in r.items]:
-                wrong.append(f'this exact batch is already being sent as {r.id}')
-        return wrong
+        count = len(past)
+        firsts, links = sum(bool(e.get('first')) for e in past), sum(bool(LINK.search(e.get('text', ''))) for e in past)
+        for e in past:
+            if e.get('what') == 'text':
+                same.setdefault(self._flat(e.get('text', '')), set()).add(e['chat'])
+        for i in items:
+            new, first, link = i.what != 'read', self._is_first(i), i.what != 'read' and bool(LINK.search(i.text))
+            chats = same.get(self._flat(i.text), set()) if i.what == 'text' and len(self._flat(i.text)) > 20 else set()
+            if new and count >= limits['day']:
+                why = f'the daily limit is {limits["day"]} messages, and that many were sent or are in this batch'
+            elif first and firsts >= limits['first_day']:
+                why = f'more than {limits["first_day"]} first messages to new people in a day looks like spam'
+            elif link and links >= limits['links_day']:
+                why = f'more than {limits["links_day"]} messages with a link in a day looks like spam'
+            elif i.chat.id in chats:
+                why = 'the same text was sent to this chat within a day, or is already in this batch'
+            elif len(chats) >= limits['same_text']:
+                why = f'the same text to more than {limits["same_text"]} chats looks like spam'
+            elif (room := room - self._length(i)) < 0 and out:
+                why = 'the form is full: send it in the next batch'
+            else:
+                out.append(i)
+                count, firsts, links = count + new, firsts + first, links + link
+                if i.what == 'text':
+                    same.setdefault(self._flat(i.text), set()).add(i.chat.id)
+                continue
+            left.append((i.n, i.chat.name, why))
+        return out
+
+    @staticmethod
+    def _flat(text):
+        return ' '.join(text.casefold().split())
+
+    @staticmethod
+    def _length(item):
+        """Bytes a message takes in the form, not counting the field for its text: the start of a long one is in there twice."""
+        label = item.label()
+        return len(label.encode()) + (len(label[:200].encode()) + 40 if len(label) > 240 else 0) + 120
 
     @staticmethod
     def _is_first(item):
@@ -282,27 +395,89 @@ class Outbox:
         """A fingerprint of what a batch asks for, to find its form again."""
         return hashlib.sha256(json.dumps([m.model_dump() for m in messages]).encode()).hexdigest()
 
-    def form(self, items, key):
-        """(the question, the form) for the owner: a checkbox per message, all checked."""
-        self.shown = {k: v for k, v in self.shown.items() if v[1] > self.now() - 86400}
-        fields, (once, _) = {}, self.shown.setdefault(key, (secrets.token_hex(8), self.now()))
+    def _kept(self):
+        """The forms without an approval: a closed one for half an hour, one that is still open for a day."""
+        self.forms = {k: x for k, x in self.forms.items() if x.at > self.now() - (86400 if x.open else KEPT_FOR)}
+        return self.forms
+
+    def form(self, messages, items, left):
+        """(the question, the form) for the owner: a checkbox per message, all checked, and a field to change each text."""
+        key, asks = self.key(messages), ''
+        shown = self._kept().get(key)
+        if shown is None or not shown.open:
+            self.count += shown is None
+            shown = self.forms[key] = Shown(shown.number if shown else self.count, messages, secrets.token_hex(8), self.now())
+        if left:
+            asks = '\n\nLeft out:\n' + '\n'.join([*left[:20], *([f'and {len(left) - 20} more'] if len(left) > 20 else [])])
+        texts = [i for i in items if i.what in WORDS and i.text and BREAK not in i.text]
+        room = FORM_MOST - sum(map(self._length, items)) - len(asks.encode())
+        change = sum(len(i.text.encode()) + 180 for i in texts) <= room
+        fields = {}
         for i in items:
-            label = i.label()
+            label, box = i.label(), i.box(shown.once)
             short = label if len(label) <= 240 else label[:200].rstrip() + '... (full text below)'
-            fields[i.box(once)] = (bool, Field(True, title=short, description=label if short != label else None))
+            fields[box] = (bool, Field(True, title=short, description=label if short != label else None))
+            if change and i in texts:
+                fields[f't{box[1:]}'] = (str | None, Field(i.text.replace('\n', f' {BREAK} '),
+                                                           title=f'Text for {view.one_line(i.chat.name, 40)}'))
         many = f'these {len(items)} messages' if len(items) > 1 else 'this message'
-        return (f'Send {many} from your Telegram account? Uncheck anything you don\'t want to send.',
+        how = '' if not texts else ' This form is too long to change texts in it.' if not change else \
+            ' You can change a text in the field below it' + (f' ({BREAK} is a new line).' if any('\n' in i.text for i in texts) else '.')
+        return (f'Send {many} from your Telegram account? Uncheck anything you don\'t want to send.{how}{asks}',
                 create_model('Messages', **fields))
 
     # after approval
 
+    def closed(self, key, how):
+        """The owner didn't approve it: the form is kept, to be shown again. Returns what the reader is told."""
+        shown = self._kept().get(key)
+        if shown is None:                                       # the server was restarted while it was open
+            return 'The owner did not approve it, so nothing was sent.'
+        took, shown.open, shown.at = self.now() - shown.at, False, self.now()
+        print(f'a form with {len(shown.messages)} messages was not approved: {how} after {took:.0f} s', flush=True)
+        if how == 'unable':
+            said = 'This client can\'t show the owner a form (MCP calls that elicitation).'
+        elif took < BY_ITSELF:
+            said = 'The answer came right away, so this client most likely never showed the owner the form.'
+        elif how == 'decline':
+            said = 'The owner said no.'
+        else:
+            said = 'The owner closed the form, or the client could not show it.'
+        return (f'{said} Nothing was sent. Form {shown.number} is kept for 30 minutes: show_form_again shows it to them once more, '
+                'if they want that.')
+
+    def again(self, number=None):
+        """The messages of a form that was not approved; without a number, of the last one."""
+        found = [x for x in self._kept().values() if number in (None, x.number)]
+        if not found:
+            raise Refused('that form is gone: send the messages again with send_messages')
+        return max(found, key=lambda x: (x.at, x.number)).messages
+
     def answered(self, items, key, answer):
-        """(what the owner checked, what no longer matches the form). The form is used up after this."""
-        once, _ = self.shown.pop(key, (None, 0))
-        if once is None:
+        """([what the owner checked, with the texts as they left them], [what is not sent anyway]). The form is used up after
+        this."""
+        shown = self._kept().get(key)
+        if shown is None or not shown.open:
             raise Refused('this form was already answered: one approval never sends twice')
-        checked, boxes = answer.model_dump(exclude_unset=True), type(answer).model_fields
-        return [i for i in items if checked.get(i.box(once)) is True], [i for i in items if i.box(once) not in boxes]
+        del self.forms[key]
+        given, boxes, checked, other = answer.model_dump(exclude_unset=True), type(answer).model_fields, [], []
+        for i in items:
+            box, name = i.box(shown.once), f'message {i.n} ({i.chat.name})'
+            if box not in boxes:
+                other.append(f'{name} no longer matches the form, so it was not sent')
+            elif given.get(box) is True:
+                field, most = given.get(f't{box[1:]}'), CAPTION_MOST if i.what == 'files' else TEXT_MOST
+                text = i.text if field is None else view.typed(field.replace(BREAK, '\n'))
+                if not text and i.text and i.what != 'files':
+                    other.append(f'{name} was not sent: the owner deleted its whole text')
+                    continue
+                if view.length(text) > most:
+                    other.append(f'{name} was not sent: the owner\'s own text is longer than Telegram\'s limit of {most} characters')
+                    continue
+                if text != i.text and text != view.typed(i.text):
+                    i.before, i.text = i.text, text
+                checked.append(i)
+        return checked, other
 
     def add(self, items):
         rid, number = self._time(self.now(), '%m%d-%H%M%S'), 1
@@ -311,8 +486,11 @@ class Outbox:
             rid = f'{rid.split("+")[0]}+{number}'
         found = Batch(rid, items, self.now())
         for i in items:
-            self.store.log(batch=rid, n=i.n, chat=i.chat.id, to=i.chat.name, what=i.what, text=i.text, ref=i.ref,
-                           reply_to=i.reply_to, first=self._is_first(i), state='queued')
+            more = {'before': i.before} if i.before else {}
+            self.store.log(batch=rid, n=i.n, chat=i.chat.id, to=i.chat.name, user=i.chat.username, what=i.what, text=i.text,
+                           ref=i.ref or i.shows, reply_to=i.reply_to, first=self._is_first(i), state='queued', **more)
+            if i.before:
+                self.store.edited(chat=i.chat.id, to=i.chat.name, before=i.before, after=i.text)
         self.batches[rid] = found
         self.queue.put_nowait(found)
         if self.task is None or self.task.done():
@@ -321,7 +499,8 @@ class Outbox:
 
     def _end(self, r, item, state, why=''):
         item.state, item.why = state, why
-        self.store.log(batch=r.id, n=item.n, state=state, why=why, id=item.id)
+        gave = {'at': item.at, 'later': item.ids} if state == 'scheduled' else {'ids': item.ids} if item.ids else {}
+        self.store.log(batch=r.id, n=item.n, state=state, why=why, **gave)
 
     async def _work(self):
         while True:
@@ -341,11 +520,12 @@ class Outbox:
                 r.done.set()
 
     def pause(self, before, item):
-        """Seconds to wait before a message: longer between two chats, and longer for a longer text."""
-        typing = min(8.0, 0.04 * len(item.text)) if item.what in ('text', 'edit') else 0
+        """Seconds to wait before a message: longer between two chats, and longer for a longer text. A scheduled one doesn't
+        need that pace."""
+        typing = min(8.0, 0.04 * len(item.text)) if item.what in WORDS and not item.at else 0
         if before is None:
             return typing / 2
-        return typing + (self.between(1.5, 3.5) if before.chat.id == item.chat.id else self.between(4, 10))
+        return typing + (self.between(1.5, 3.5) if before.chat.id == item.chat.id or item.at else self.between(4, 10))
 
     async def _try(self, r, item):
         """Send one message and record what happened to it."""
@@ -398,8 +578,9 @@ class Outbox:
 
     def _unclear(self, r, item, e):
         if item.state == 'sending':
-            self._end(r, item, 'unknown', f'something went wrong while sending it ({type(e).__name__}): check the chat')
-        elif item.state != 'sent':
+            where = 'check the chat' + ' and its Scheduled Messages' * bool(item.at)
+            self._end(r, item, 'unknown', f'something went wrong while sending it ({type(e).__name__}): {where}')
+        elif item.state not in ('sent', 'scheduled'):
             self._end(r, item, 'failed', f'something went wrong before it was sent ({type(e).__name__})')
 
     @staticmethod
@@ -410,13 +591,16 @@ class Outbox:
                 'UserPrivacyRestricted': 'this person\'s privacy settings do not allow it',
                 'MessageNotModified': 'the new text is the same as the old one',
                 'ReactionInvalid': 'this chat does not allow that reaction',
+                'QuoteTextInvalid': 'Telegram can\'t find that quote in the message',
+                'ScheduleTooMuch': 'this chat already has a hundred scheduled messages, and Telegram allows no more',
                 'AllowPaymentRequired': 'this person only takes paid messages'}.get(name, f'Telegram refused it ({name})')
 
     async def _send(self, r, item):
         rules, chats = self.rules(), await self.account.chats()
-        self.client.refused = frozenset(c.id for c in chats.values() if why_not(rules, c))      # the guard's own list
+        self.client.refused = frozenset(c.id for c in chats.values()            # the guard's own list
+                                        if why_not(rules, c, item.archived and c.id == item.chat.id))
         chat = await self.account.again(chats.get(item.chat.id, item.chat))
-        why = why_not(rules, chat) or await self._changed(r, item, chat)
+        why = why_not(rules, chat, item.archived) or await self._changed(r, item, chat)
         if why:
             return self._end(r, item, 'held', why)
         (seen, low), peer = item.seen, chat.peer
@@ -425,27 +609,48 @@ class Outbox:
             return self._end(r, item, 'stopped', r.stopped)
         self._end(r, item, 'sending')
         with guard.sending():
-            if item.what == 'text':
-                item.id = (await self.client.send_message(peer, item.text, reply_to=item.reply_to, parse_mode=None)).id
+            if item.what in NEW:
+                item.ids = await self._post(peer, item)
             elif item.what == 'edit':
-                item.id = (await self.client.edit_message(peer, item.reply_to, item.text, parse_mode=None)).id
-            elif item.what in ('sticker', 'gif'):
-                item.id = (await self.client.send_file(peer, item.document, reply_to=item.reply_to)).id
+                item.ids = [(await self.client.edit_message(peer, item.reply_to, item.text, parse_mode=None)).id]
             elif item.what == 'reaction':
                 await self.client(f.messages.SendReactionRequest(
                     peer, item.reply_to, reaction=[t.ReactionEmoji(item.text)]))
             elif seen:
                 await self.client.send_read_acknowledge(peer, max_id=seen)
-        self._end(r, item, 'sent', 'left unread: it has older messages that were never shown here' if skipped and item.what != 'read'
-                  else '')
+        if item.at:                                             # nobody was answered yet, so nothing is marked as read
+            self._end(r, item, 'scheduled')
+        else:
+            self._end(r, item, 'sent', 'left unread: it has older messages that were never shown here'
+                      if skipped and item.what != 'read' else '')
         with guard.sending():                                   # it was sent: nothing below may say otherwise
             try:
-                if chat.kind != 'self' and item.what in ('text', 'sticker', 'gif', 'reaction') and seen and not skipped:
+                if chat.kind != 'self' and item.what in (*NEW, 'reaction') and not item.at and seen and not skipped:
                     await self.client.send_read_acknowledge(peer, max_id=seen)
                 await self.client(f.account.UpdateStatusRequest(offline=True))
             except Exception as e:
                 print(f'batch {r.id}: message {item.n} was sent, but not the read mark after it ({type(e).__name__})',
                       flush=True)
+
+    async def _post(self, peer, item):
+        """The one place where something new is sent. Returns the numbers Telegram gave it. A text is sent as is, with no
+        formatting read into it, and a photo or file as a new message from the owner, not as a forward."""
+        how = {'silent': item.silent or None,
+               'schedule_date': datetime.datetime.fromtimestamp(item.at, datetime.timezone.utc) if item.at else None,
+               'reply_to': t.InputReplyToMessage(item.reply_to, quote_text=item.quote or None) if item.reply_to else None}
+        media, words = [utils.get_input_media(m) for m in item.media], item.text if item.what == 'files' else ''
+        if item.what == 'text':
+            request = f.messages.SendMessageRequest(peer, item.text, **how)
+        elif len(media) == 1:
+            request = f.messages.SendMediaRequest(peer, media[0], words, **how)
+        else:
+            request = f.messages.SendMultiMediaRequest(
+                peer, [t.InputSingleMedia(m, '' if n else words) for n, m in enumerate(media)], **how)
+        found = await self.client(request)
+        if isinstance(found, t.UpdateShortSentMessage):
+            return [found.id]
+        gave = {u.random_id: u.id for u in getattr(found, 'updates', ()) if isinstance(u, t.UpdateMessageID)}
+        return [gave[x.random_id] for x in getattr(request, 'multi_media', [request]) if x.random_id in gave]
 
     async def _changed(self, r, item, chat):
         """What changed since the owner approved it that they have to see first, or ''."""
@@ -453,13 +658,20 @@ class Outbox:
             return 'the approval is more than an hour old'
         if rest := self._rest():
             return rest
+        if item.at and item.at < self.now() + 20:
+            return f'{item.when} passed before it could be handed to Telegram'
         if item.reply_to:
             found = (await self.account.by_id(chat, [item.reply_to])).get(item.reply_to)
             if found is None or view.mark(found) != item.about:
                 return f'the message it {"edits" if item.what == "edit" else "replies to"} was changed or deleted'
-        if chat.kind != 'self' and item.what in ('text', 'sticker', 'gif'):
-            ours = {e.get('id') for e in self.store.logged().values() if e.get('chat') == chat.id}
-            theirs, own = await self.account.news(chat, item.seen[0], ours)
+        if item.what == 'files':                                # fetched again: Telegram's permission to use a file expires
+            have = await self.account.saved(item.numbers)
+            media = [have[n].photo or have[n].document for n in item.numbers if n in have]
+            if [getattr(m, 'id', 0) for m in media] != [m.id for m in item.media]:
+                return 'the files in Saved Messages were changed or deleted'
+            item.media = media
+        if chat.kind != 'self' and item.what in NEW:
+            theirs, own = await self.account.news(chat, item.seen[0])
             if theirs and chat.kind == 'person':
                 return f'{theirs} new message{"s" * (theirs > 1)} came in since the chat was read: read it again'
             if own:
@@ -475,6 +687,23 @@ class Outbox:
                 left += sum(i.state == 'queued' for i in r.items)
         return left
 
+    async def unschedule(self, rid, n):
+        """Take back a scheduled message, and say who would have gotten it. Only works for messages in this log."""
+        entry = self.store.waiting().get((rid, n))
+        if entry is None:
+            raise Refused('there is no such scheduled message: send_status lists them')
+        mine, everybody = entry['chat'] == self.account.me.id, await self.account.chats() | await self.account.people()
+        if not mine and entry['chat'] not in everybody:
+            raise Refused('that chat is gone')
+        try:
+            with guard.sending():
+                await self.client(f.messages.DeleteScheduledMessagesRequest(
+                    t.InputPeerSelf() if mine else everybody[entry['chat']].peer, entry['later']))
+        except errors.BadRequestError:
+            raise Refused('Telegram no longer has that scheduled message: it was sent, or the owner deleted it') from None
+        self.store.log(batch=rid, n=n, state='taken back', why='')
+        return entry['to']
+
     async def idle(self, seconds):
         """Wait until nothing is being sent, for this many seconds at most."""
         try:
@@ -489,12 +718,14 @@ class Outbox:
         if self.task is not None:
             self.task.cancel()
 
-    def _time(self, at, form='%a %d %b %H:%M'):
+    def _time(self, at, form=''):
+        """A moment in the owner's timezone, with its year if that isn't this one."""
         rules = self.rules()
-        return datetime.datetime.fromtimestamp(at, rules.tz if rules else None).strftime(form)
+        day, today = (datetime.datetime.fromtimestamp(x, rules.tz if rules else None) for x in (at, self.now()))
+        return day.strftime(form or ('%a %d %b %H:%M' if day.year == today.year else '%a %d %b %Y %H:%M'))
 
     def report(self, rid=None, hours=24):
-        """What happened to the messages, according to the log."""
+        """What happened to the messages, according to the log; without a batch, also what is scheduled."""
         lines, last = [], None
         for (found, n), e in self.store.logged(hours).items():
             if rid and found != rid:
@@ -502,9 +733,25 @@ class Outbox:
             if found != last:
                 lines.append(f'batch {found}')
                 last = found
-            what = {'text': '', 'read': 'mark as read'}.get(e.get('what'), e.get('what', ''))
-            said = view.one_line(e.get('text', ''), 60)
-            why = f' ({e["why"]})' if e.get('why') else ''
-            lines.append(f'  {n}. {view.named(e.get("to", ""))}: {" ".join(x for x in (what, said, e.get("ref", "")) if x)} -> '
-                         f'{e["state"]}{why}')
+            state = e['state'] if e['state'] != 'scheduled' else \
+                f'scheduled for {self._time(e["at"])}' if e['at'] > self.now() else f'was scheduled for {self._time(e["at"])}'
+            why = '; '.join(x for x in (e.get('why'), 'the owner changed the text' if e.get('before') else '') if x)
+            lines.append(f'  {n}. {self._told(e)} -> {state}{f" ({why})" if why else ""}')
+        if not rid and (waiting := self.store.waiting()):
+            lines.append('scheduled (unschedule takes one back)')
+            lines += [f'  batch {found}, message {n}: {self._time(e["at"])} | {self._told(e)}{self._still(e)}'
+                      for (found, n), e in waiting.items()]
         return '\n'.join(lines) or 'nothing was sent in that time'
+
+    @staticmethod
+    def _told(e):
+        what, said, ref = e.get('what', ''), view.one_line(e.get('text', ''), 60), e.get('ref', '')
+        parts = (ref, said and f'with "{said}"') if what == 'files' else \
+            ({'text': '', 'read': 'mark as read'}.get(what, what), said, ref)
+        return f'{view.named(e.get("to", ""))}: {" ".join(x for x in parts if x)}'
+
+    def _still(self, e):
+        """Telegram sends it by itself, even if the owner's rules say no by now."""
+        rules = self.rules()
+        never = rules and rules.is_never(e['chat'], e.get('to', ''), e.get('user', ''))
+        return ' (THIS CHAT IS NEVER MESSAGED ANYMORE: take it back now)' if never else ''

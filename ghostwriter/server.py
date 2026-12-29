@@ -8,7 +8,7 @@ import time
 
 import uvicorn
 
-from . import __version__, doors, login, paths
+from . import __version__, doors, guard, login, paths
 from .account import Account
 from .app import Hub, build
 from .outbox import Outbox
@@ -17,11 +17,11 @@ from .store import Store
 
 class Quiet(logging.Handler):
     """Library log messages without the values in them, since those could quote a chat: only where it happened and the kind of
-    error. Of the less important ones only the pauses Telegram asked for, with their length."""
+    error. Of the less important ones only the pauses Telegram asked for: how long, and for which request."""
     def emit(self, record):
         if record.levelno < logging.WARNING:
             if 'flood wait' in str(record.msg):
-                print(f'telegram: asked for a pause of {record.args[1]} s', flush=True)
+                print(f'telegram: asked for a pause of {record.args[1]} s ({guard.asking.get()})', flush=True)
             return
         kind = f' ({record.exc_info[0].__name__})' if record.exc_info and record.exc_info[0] else ''
         text = str(record.msg).split('\n')[0][:150] if record.args else ''      # with separate arguments this is only a template
@@ -35,8 +35,22 @@ async def serve():
     store = Store(paths.PRIVATE, paths.CONFIG)
     hub, state = Hub(None, store, None), {'text': 'starting', 'well': True, 'at': 0.0, 'since': time.monotonic()}
 
+    async def prepare(account):
+        """Fetches the small pictures of the stickers once a day, each of them only once."""
+        while True:
+            await asyncio.sleep(60)
+            try:
+                came, failed = await account.prepare()
+                if came or failed:
+                    print(f'stickers: fetched {came} small pictures' + (f', {failed} failed' if failed else ''), flush=True)
+            except Exception as e:
+                print(f'stickers: could not fetch pictures ({type(e).__name__})', flush=True)
+            await asyncio.sleep(24 * 3600)
+
     async def let_go(why):
         account, outbox, hub.account, hub.outbox = hub.account, hub.outbox, None, None
+        if 'preparing' in state:
+            state.pop('preparing').cancel()
         if outbox is not None:
             outbox.stop(why)
             await outbox.idle(15)
@@ -66,7 +80,7 @@ async def serve():
             await tg.disconnect()
             raise
         hub.account, hub.outbox = account, Outbox(account, store, hub.rules)
-        state.update(text='signed in', well=True, at=time.monotonic())
+        state.update(text='signed in', well=True, at=time.monotonic(), preparing=asyncio.create_task(prepare(account)))
         print('telegram: signed in', flush=True)
 
     async def follow():

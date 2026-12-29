@@ -2,6 +2,34 @@
 
 Versions follow [semver](https://semver.org). Patch versions fix bugs, minor versions add features, and major versions need a change on your side.
 
+## 1.1.0
+
+New:
+
+- Photos, videos, and files can be sent. Put them into your Saved Messages and say who gets them. They go out as new messages with a caption, several as one album.
+- You can change a text right in the form. Your version is sent, and the last changes are kept so the next drafts come closer to how you write.
+- Messages can be scheduled, and taken back until they go out.
+- Direct replies can quote part of a message, and a message can arrive without a sound.
+- `left_on_read` lists people who wrote last and got no answer from you.
+- `read_chats` and `search_messages` can be limited to certain days.
+- `inbox` starts with the birthdays of today and tomorrow.
+- Messages sent from here are marked `[drafted here]`, and `only_owner` leaves them out, so only what you typed counts as your style.
+- A form you closed, or one your client never showed you, can be shown again for half an hour.
+- `send_status` waits until everything is sent.
+- YouTube links without a preview get their title.
+- Notes can have 4,000 characters instead of 1,200.
+
+Changed:
+
+- A message that can't be sent is left out and named, and the others still go out. Before, it stopped the whole batch.
+- Archived chats can get a message if you ask for exactly that one.
+
+Fixed:
+
+- Pinned chats counted as archived, so they couldn't be answered.
+- Searching stickers took too long with many packs. The list and small pictures of them are kept on the server now.
+- The workers sometimes took ten seconds to stop.
+
 ## 1.0.0
 
 First public release.

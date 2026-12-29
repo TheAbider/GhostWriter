@@ -16,7 +16,7 @@ x-tight: &tight
 
 x-image: &image
   build: {context: ., target: server}
-  image: ghostwriter:1.0.0
+  image: ghostwriter:1.1.0
 
 services:
   server:                                       # holds the login and only talks to Telegram
@@ -50,7 +50,7 @@ services:
   speech:                                       # transcribes voice messages: no network, no login
     <<: *tight
     build: {context: ., target: speech}
-    image: ghostwriter-speech:1.0.0
+    image: ghostwriter-speech:1.1.0
     profiles: [speech]
     container_name: ghostwriter-speech
     user: "10080:10079"

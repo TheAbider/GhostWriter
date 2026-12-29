@@ -17,6 +17,8 @@ EMOJI = ('\u00a9\u00ae\u203c\u2049\u2122\u2139\u2190-\u21ff\u2300-\u23ff\u2460-\
 GLUE = (f'(?<=[{EMOJI}])\ufe0f|(?<=[0-9#*])\ufe0f(?=\u20e3)|(?<=[{EMOJI}\ufe0f])\u200d(?=[{EMOJI}])'
         '|(?<=\U0001f3f4)\U000e0067\U000e0062(?:\U000e0065\U000e006e\U000e0067|\U000e0073\U000e0063\U000e0074'
         '|\U000e0077\U000e006c\U000e0073)\U000e007f')
+PLAIN = str.maketrans({'\u2018': "'", '\u2019': "'", '\u201c': '"', '\u201d': '"', '\u2013': '-', '\u2014': '-'})
+YOUTUBE = re.compile(r'(?i)(?:youtube\.com/(?:watch\?(?:[^\s#]*&)?v=|shorts/|live/|embed/)|youtu\.be/)([\w-]{11})(?![\w-])')
 # for each Latin letter the ones that look like it: Cyrillic, Greek, Armenian, Cherokee, Lisu, phonetic
 ALIKE = {chr(int(number, 16)): letter for letter, numbers in {
     'a': '430 410 3b1 391 251 13aa a4ee', 'b': '412 42c 392 13f4 a4d0', 'c': '441 421 3f2 3f9 13df a4da', 'd': '501 13a0 a4d3',
@@ -49,6 +51,17 @@ def clean(text):
 def tidy(text):
     """No trailing spaces, no double spaces, no two empty lines in a row: nothing is left that could hide a code."""
     return re.sub(r'\n{3,}', '\n\n', re.sub(r' +\n', '\n', re.sub(' {2,}', ' ', text))).strip()
+
+
+def length(text):
+    """The length in characters as Telegram counts them: an emoji is two."""
+    return len(text.encode('utf-16-le')) // 2
+
+
+def typed(text):
+    """A text from a field of the form, with the curly quotes and long dashes a phone's keyboard makes turned back into plain
+    ones."""
+    return tidy(re.sub(r'\n +', '\n', clean(text).translate(PLAIN)))
 
 
 def disguised(text):
@@ -92,7 +105,7 @@ def name_of(entity):
 
 def named(name):
     """A name in one of our lines: in quotes if it could be mistaken for more than a name (a colon ends it there), or for "me"."""
-    return f'"{name}"' if ':' in name or '|' in name or skeleton(name) == 'me' else name
+    return f'"{name}"' if any(c in name for c in ':|[') or skeleton(name) == 'me' else name
 
 
 def quoted(m, most=160):
@@ -105,6 +118,13 @@ def mark(m):
     """What a message says and shows, to tell later whether it was changed. (Link previews don't count: they show up later.)"""
     kind = media_kind(m)
     return f'{kind} {getattr(m.photo or m.document, "id", 0) if kind else 0} {m.message}'
+
+
+def videos(m):
+    """The ids of the YouTube videos a message links to, except the one whose title its own preview shows."""
+    links = [e.url for e in m.entities or [] if isinstance(e, t.MessageEntityTextUrl)]
+    found, own = dict.fromkeys(YOUTUBE.findall(' '.join([m.message or '', *links]))), m.web_preview
+    return [v for v in found if not (own and own.title and v in YOUTUBE.findall(own.url))]
 
 
 def clock(seconds):
@@ -227,9 +247,9 @@ def story(item, whose, tz):
     return f'{whose} story from {item.date.astimezone(tz):%a %d %b %H:%M}: {kind}' + (f', "{said}"' if said else '')
 
 
-def message(m, tz, me, replied=None, story='', heard=''):
+def message(m, tz, me, replied=None, story='', heard='', drafted=False, titles=()):
     """One message: "#551 Fri 26 Dec 21:03 Jake: text [photo]", with further lines of its text indented."""
-    parts = []
+    parts = ['[drafted here]'] if drafted else []
     if m.action is not None:
         parts.append(service(m))
     if m.fwd_from:
@@ -246,6 +266,7 @@ def message(m, tz, me, replied=None, story='', heard=''):
         parts.append(text.replace('\n', '\n    | '))
     if m.action is None and not (story and isinstance(m.media, t.MessageMediaStory)):
         parts.append(describe(m))
+    parts += [f'[YouTube: {x}]' for x in titles]
     if heard:
         parts.append(f'[transcript: "{one_line(heard, 4000)}"]')
     if unheard(m):

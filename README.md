@@ -5,9 +5,10 @@ An MCP server for your own Telegram account. It reads your chats without marking
 It logs in as you, the same way Telegram Desktop does. It isn't a bot, and it's not meant for mass messaging.
 
 - Reading doesn't mark a chat as read, doesn't change your "last seen", and doesn't mark voice messages as played. A chat is marked as read when you answer it or say so.
-- Before anything is sent, you get a list with the exact texts and uncheck what you don't want to send.
+- Before anything is sent, you get a form with the exact texts. You uncheck what you don't want to send, and you can change a text right there.
+- Messages can go out later, at a time you approved with them.
 - Voice messages are turned into text on your own machine, in 25 European languages and without a GPU.
-- Your client can look at photos, videos, stickers, and GIFs, and send your own stickers and saved GIFs.
+- Your client can look at photos, videos, stickers, and GIFs. It can send your own stickers, your saved GIFs, and photos or files you put into your Saved Messages.
 - You can set chats that never get a message, chats that stay hidden, words you never use, and daily limits.
 
 ## Setup
@@ -48,35 +49,50 @@ Sending needs a client that can show you a form (MCP calls that [elicitation](ht
 
 ## Approving messages
 
-You get a list like this:
+You get a form like this:
 
 ```
-Send these 3 messages from your Telegram account? Uncheck anything you don't want to send.
+Send these 4 messages from your Telegram account? Uncheck anything you don't want to send. You can change a text in the field below it.
+
+Left out:
+message 5 (Rowan): the owner never wants to message this chat
 
 [x] Jake Smith (replying to "are we still on for friday?"): yes! 7 works
-[x] Hiking group: sticker 😂 (a dog laughs)
+    Text for Jake Smith: yes! 7 works
+[x] Hiking group: photo (the view from the ridge)
+[x] [sends Thu 31 Dec 23:59] Mia Lopez: happy new year!!
+    Text for Mia Lopez: happy new year!!
 [x] Pia (@pia_example, you have never messaged them): hi, Jake gave me your name
+    Text for Pia: hi, Jake gave me your name
 ```
 
-The server writes this list from exactly what it would send. It also tells you if you've never messaged somebody before, if two people have look-alike names, or if a chat has older unread messages you haven't been shown.
+The server writes this form from exactly what it would send. It also tells you if you've never messaged somebody before, if two people have look-alike names, or if a chat has older unread messages you haven't been shown. A message that can't be sent is left out and named, and the others still go out.
+
+If you close the form by accident, or your client doesn't show it, you can have it shown again for half an hour.
 
 The messages then go out one at a time. If the other person wrote something new in the meantime, or you did, that message is held back. When an answer is sent, its chat is marked as read up to the last message you were shown.
+
+Scheduled messages are handed to Telegram, so they go out even if the server is off by then. Until then you can take them back.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `inbox` | Chats with unread messages, people first |
-| `read_chats` | Messages from up to 12 chats at once, with voice messages as text |
+| `inbox` | Chats with unread messages, people first, and whose birthday it is |
+| `read_chats` | Messages from up to 12 chats at once, or from certain days, with voice messages as text |
 | `search_messages`, `find_chat` | Searches all chats for words, or finds a person or group by name |
 | `look` | Photos, stickers, GIFs, videos (six frames and a transcript), and stories people replied to |
 | `wait_for_news` | Waits until somebody writes or a group mentions you, then says who |
+| `left_on_read` | People who wrote last and got no answer from you, not even a reaction |
+| `saved_files` | The photos, videos, and files in your Saved Messages, so they can be sent. Nothing else in there is shown |
 | `stickers`, `saved_gifs` | Finds your stickers and saved GIFs |
 | `owner_notes`, `write_note` | Your instructions and notes about people, stored on your server |
-| `send_messages` | Sends what you approved: texts, stickers, GIFs, reactions, edits of your own messages, or just "mark as read" |
+| `send_messages` | Sends what you approved, now or later: texts, direct replies, photos, files, stickers, GIFs, reactions, edits of your own messages, or just "mark as read" |
+| `show_form_again` | Shows a form again that you closed or never saw |
 | `send_status`, `stop_sending` | Shows what was sent, or stops what hasn't gone out yet |
+| `unschedule` | Takes back a scheduled message |
 
-It can't delete, forward, join, leave, block, pay, or change settings. The server [refuses those requests](ghostwriter/guard.py) even if a bug asks for them.
+It can't delete chats or messages (except its own scheduled ones), forward, join, leave, block, pay, or change settings. The server [refuses those requests](ghostwriter/guard.py) even if a bug asks for them.
 
 ## Rules
 
@@ -85,7 +101,8 @@ Your rules are in [`config/rules.json`](config.example/rules.json), and changes 
 These are always refused:
 
 - a chat that hasn't been read here in the last 12 hours (you can change that number)
-- archived chats, bots, and channels
+- bots and channels
+- archived chats, unless you asked for exactly that one
 - a name that doesn't match the chat
 - invisible characters, and look-alike letters from another alphabet
 
@@ -107,7 +124,7 @@ The model is NVIDIA's [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parak
 docker compose exec server ghostwriter prove
 ```
 
-This reads three of your unread chats and, if the speech worker is running, transcribes a voice message you haven't played yet. Then it asks Telegram what changed. It only prints numbers:
+This reads three of your unread chats and uses every other way of reading once. If the speech worker is running, it also transcribes a voice message you haven't played yet. Then it asks Telegram what changed. It only prints numbers:
 
 ```
 What Telegram says now:

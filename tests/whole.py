@@ -60,7 +60,8 @@ hello = client.ask('initialize', protocolVersion='2025-06-18', capabilities={'el
 client.tell('notifications/initialized')
 check('it introduces itself', hello['serverInfo']['name'] == 'ghostwriter' and 'real Telegram account' in hello['instructions'], hello)
 tools = {t['name']: t['annotations'] for t in client.ask('tools/list')['tools']}
-check('thirteen tools, and one of them sends', len(tools) == 13 and [n for n, a in tools.items() if a['destructiveHint']] == ['send_messages'], tools)
+sends = {n for n, a in tools.items() if a['destructiveHint']}
+check('seventeen tools, and only two of them can send', len(tools) == 17 and sends == {'send_messages', 'show_form_again'}, tools)
 found = client.ask('tools/call', name='inbox', arguments={})
 check('without a login every tool says so', found['isError'] and 'nobody has signed in yet' in found['content'][0]['text'], found)
 client.process.stdin.close()
