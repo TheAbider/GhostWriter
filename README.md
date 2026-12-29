@@ -154,7 +154,7 @@ No trace.
 ```bash
 docker compose exec server ghostwriter health                              # is it working?
 docker compose exec server ghostwriter call send_status '{"hours": 48}'    # what was sent
-docker compose exec server ghostwriter logout                              # end the login, at Telegram too
+docker compose exec server ghostwriter logout                              # sign out at Telegram too
 git pull && docker compose up -d --build                                   # update
 ```
 
