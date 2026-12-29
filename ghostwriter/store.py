@@ -39,8 +39,11 @@ THEIRS = ('rules.json', 'guide.md', 'labels.json')
 class Store:
     def __init__(self, folder, config, now=time.time):
         self.folder, self.config, self.now = str(folder), str(config), now
+        self.new = not os.path.exists(self.path('state.json'))              # a new server
         self.state = load(self.path('state.json'), {'seen': {}, 'looked': {}})
         self.people = load(self.path('people.json'), {})
+        self.lists = {'count': 0, 'promises': [], 'done': {}, 'no_nudge': {}} | load(self.path('lists.json'), {})
+        self._counts = load(self.path('counts.json'), {})
         self._labels, self._labels_at = {}, None
         self._numbers, self._planned = {}, {}   # what ours() looks at: {chat: numbers}, {chat: {(batch, n): (texts, when)}}
         self._sent = self._read_log()
@@ -71,6 +74,14 @@ class Store:
         """(the newest message read here, when, the oldest one with nothing skipped in between), or None."""
         found = self.state['seen'].get(str(chat_id))
         return tuple(found) if found else None
+
+    def new_since(self, version):
+        """When what this version brought first ran here. 0 on a new server, because there nothing is new to anybody."""
+        known = self.state.setdefault('news', {})
+        if version not in known:
+            known[version] = 0 if self.new else round(self.now())
+            save(self.path('state.json'), self.state)
+        return known[version]
 
     def rest(self, until):
         """Telegram limited the account: nothing is sent before this time."""
@@ -128,6 +139,53 @@ class Store:
 
     def note_on(self, key):
         return self.people.get(str(key), {}).get('note', '')
+
+    # what the owner promised, the chats they are done with, and who should not be nudged
+    def _keep_lists(self):
+        save(self.path('lists.json'), self.lists)
+
+    def promise(self, chat_id, to, what, due):
+        """Adds it, with a number of its own. The same promise to the same chat again just gets the new date."""
+        found = next((p for p in self.lists['promises'] if p['chat'] == chat_id and p['what'].casefold() == what.casefold()), None)
+        if found is None:
+            self.lists['count'] += 1
+            found = {'n': self.lists['count'], 'chat': chat_id, 'what': what, 'at': round(self.now())}
+            self.lists['promises'].append(found)
+        found |= {'to': to, 'due': due}
+        self._keep_lists()
+        return found
+
+    def promised(self, n):
+        return next((p for p in self.lists['promises'] if p['n'] == n), None)
+
+    def promise_done(self, n):
+        self.lists['promises'].remove(self.promised(n))
+        self._keep_lists()
+
+    def mark(self, which, chat_id, value):
+        """Puts a chat on the list "done" (with its newest message at that time) or "no_nudge" (with its name). None takes it
+        off."""
+        self.lists[which].pop(str(chat_id), None)
+        if value is not None:
+            self.lists[which][str(chat_id)] = value
+        self._keep_lists()
+
+    def is_done(self, chat):
+        """Whether the owner is done with a chat as it is now. A newer message ends that."""
+        return chat.top <= self.lists['done'].get(str(chat.id), -1)
+
+    def no_nudge(self, chat):
+        return str(chat.id) in self.lists['no_nudge']
+
+    # how many messages a chat has: asked once, and good until somebody writes there again
+    def counted(self, chat):
+        """(how many messages it has, how many of the last hundred are the owner's), or None."""
+        top, *found = self._counts.get(str(chat.id), (None,))
+        return tuple(found) if top == chat.top else None
+
+    def keep_count(self, chat, *found):
+        self._counts[str(chat.id)] = [chat.top, *found]
+        save(self.path('counts.json'), self._counts)
 
     # files that only grow, one entry per line
     def _lines(self, name):

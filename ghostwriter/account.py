@@ -10,7 +10,7 @@ import time
 from telethon import errors, functions as f, types as t, utils
 
 from . import speech, view
-from .rules import words
+from .rules import why_not, words
 from .worker import Failed
 
 CACHE = 45                      # seconds to reuse the list of chats
@@ -24,6 +24,8 @@ HEAR_LONGEST = 180              # seconds of audio; a longer one is only transcr
 BACK_MOST = 1000                # messages to search for the owner's own, or for those from a time range
 BIRTHDAYS = 6 * 3600            # seconds to reuse the birthdays
 ENDS = 600                      # and what people wrote last (left_on_read)
+MUCH, SHARE = 50, 20            # messages in a chat that count as a lot, and how many of the last hundred have to be the owner's
+COUNT_WAIT = 20                 # seconds to count them in one call; the rest is counted in the background
 EXTRA_MOST, EXTRA_WAIT = 5, 5   # links, and people whose stories are discussed, looked up in one call; seconds for each
 INDEX_WAIT = 20                 # seconds for the list of stickers; after that, the saved one is used
 WHOLE_MOST = 4_000_000          # bytes to fetch of a sticker or GIF that has no small picture of its own
@@ -48,7 +50,7 @@ class Chat:
     mentions: int = 0
     read_to: int = 0            # the newest message the owner has read
     top: int = 0                # the newest message there is; 0 if nobody ever wrote
-    wrote: bool = False         # the owner has written there, and somebody read it
+    seen_to: int = 0            # the newest of the owner's own messages that somebody there has seen
     muted: bool = False
     archived: bool = False
     pinned: bool = False
@@ -102,7 +104,7 @@ class Account:
         """What the chat's own entry says. Only that tells whether the chat is archived: Telegram's answer for the archive
         starts with the pinned chats of the main list."""
         chat.unread, chat.mentions, chat.marked = raw.unread_count, raw.unread_mentions_count, bool(raw.unread_mark)
-        chat.read_to, chat.top, chat.wrote = raw.read_inbox_max_id, raw.top_message, raw.read_outbox_max_id > 0
+        chat.read_to, chat.top, chat.seen_to = raw.read_inbox_max_id, raw.top_message, raw.read_outbox_max_id
         chat.archived, chat.pinned = raw.folder_id == ARCHIVE, bool(raw.pinned)
         return chat
 
@@ -154,9 +156,9 @@ class Account:
 
     async def has_written(self, chat):
         """Whether the owner ever wrote to this chat."""
-        if not chat.wrote and chat.top and chat.id not in self._wrote and (await self._own(chat, 1, typed=False))[0]:
+        if not chat.seen_to and chat.top and chat.id not in self._wrote and (await self._own(chat, 1, typed=False))[0]:
             self._wrote.add(chat.id)
-        return chat.wrote or chat.id in self._wrote
+        return chat.seen_to > 0 or chat.id in self._wrote
 
     async def people(self):
         """Contacts there is no chat with yet: {id: Chat}."""
@@ -287,7 +289,7 @@ class Account:
             if not marked and not m.out and m.id > chat.read_to:
                 out.append('---- unread from here ----')
                 marked = True
-            out.append(view.message(m, tz, self.me.id, have.get(m.reply_to_msg_id), stories.get(m.id, ''),
+            out.append(view.message(m, tz, self.store.now(), self.me.id, have.get(m.reply_to_msg_id), stories.get(m.id, ''),
                                     self._heard.get(self._sound(m), ''), self.drafted(chat, m), titles.get(m.id, ())))
         return out
 
@@ -311,12 +313,13 @@ class Account:
 
     async def left_on_read(self, days):
         """[(Chat, what they wrote since the owner's last message, newest first)]: people who wrote last, whose messages the owner
-        read but answered with neither a message nor a reaction. Newest first. Each one is a request, and Telegram soon asks for
-        a pause when there are many, so the answer is reused for a while as long as nobody wrote there."""
+        read but answered with neither a message nor a reaction. Newest first, without those the owner is done with. Each one is a
+        request, and Telegram soon asks for a pause when there are many, so the answer is reused for a while as long as nobody
+        wrote there."""
         since, out = datetime.datetime.fromtimestamp(self.store.now() - days * 86400, datetime.timezone.utc), []
         for c in (await self.chats(fresh=True)).values():
             if c.kind != 'person' or c.gone or c.archived or c.is_unread or not c.last or c.last.out or c.last.date < since \
-                    or not self.shown(c) or self._reacted([c.last]):
+                    or not self.shown(c) or self.store.is_done(c) or self._reacted([c.last]):
                 continue
             top, at, theirs = self._ends.get(c.id, (0, -1e9, []))
             if top != c.top or self.clock() - at > ENDS:
@@ -333,6 +336,24 @@ class Account:
             return getattr(m.reactions, kind, None) or []
         return any(r.chosen_order is not None for r in of(theirs[0], 'results')) \
             or any(r.my and r.date >= theirs[0].date for m in theirs for r in of(m, 'recent_reactions'))
+
+    async def gone_quiet(self, days, patience=COUNT_WAIT):
+        """([(Chat, how many messages it has)]: people the owner used to write with a lot, where nobody has written for this many
+        days, the ones with the most messages first; how many chats are not counted yet). Leaves out everybody who is never
+        messaged, the archive, chats the owner is done with, and people they don't want to nudge."""
+        since = datetime.datetime.fromtimestamp(self.store.now() - days * 86400, datetime.timezone.utc)
+        quiet = [c for c in (await self.chats()).values() if c.kind == 'person' and c.last and c.last.date < since
+                 and not why_not(self.rules, c) and not self.store.is_done(c) and not self.store.no_nudge(c)]
+        with contextlib.suppress(errors.RPCError, TimeoutError):
+            async with asyncio.timeout(patience):
+                for c in quiet:
+                    if self.store.counted(c) is None:
+                        page = await self.client.get_messages(c.peer, limit=100)
+                        self.store.keep_count(c, page.total, sum(bool(m.out) for m in page))
+                        await self.sleep(0.5)
+        many = [(c, self.store.counted(c)) for c in quiet]
+        return sorted([(c, n[0]) for c, n in many if n and n[0] >= MUCH and n[1] >= SHARE], key=lambda x: -x[1]), \
+            sum(n is None for _, n in many)
 
     async def search(self, text, chat=None, mine=False, limit=30, since=None, until=None):
         if chat:

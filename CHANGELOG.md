@@ -2,6 +2,21 @@
 
 Versions follow [semver](https://semver.org). Patch versions fix bugs, minor versions add features, and major versions need a change on your side.
 
+## 1.2.0
+
+New:
+
+- `write_note` can save what you told somebody you'd do, with a date if there is one. `inbox` starts with those until they're done.
+- If you leave somebody on read on purpose, you can say so. They stay off the lists until they write again.
+- `read_chats` and the lists say whether a person has seen your last message.
+- You can have one of your own messages deleted for everybody. It needs your approval in the form like everything else.
+- `inbox` can list people you used to write with a lot but haven't in 30 days or more. You can also keep somebody off that list for good.
+- After an update, `owner_notes` explains what's new for a month, so chats that were already open can use it too.
+
+Changed:
+
+- Messages from another year are shown with the year.
+
 ## 1.1.0
 
 New:

@@ -21,7 +21,7 @@ services:
 
   keys:                                         # keeps Cloudflare's public keys up to date, so the server can verify every token
     build: {context: ., target: server}
-    image: ghostwriter:1.1.0
+    image: ghostwriter:1.2.0
     container_name: ghostwriter-keys
     command: keys
     user: "10081:10079"

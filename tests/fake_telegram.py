@@ -61,7 +61,8 @@ class Telegram:
 
     def add(self, entity, messages=(), unread=0, archived=False, muted=None, read_to=None, marked=False, pinned=False,
             mentions=0, known=True):
-        """A chat with its messages, each a text or a dict of fields; `known`: somebody there has read the owner's messages."""
+        """A chat with its messages, each a text or a dict of fields; `known`: somebody there has read the owner's messages, all of
+        them or up to this number."""
         pid = utils.get_peer_id(entity)
         self.entities[pid] = entity
         self.history[pid] = []
@@ -155,7 +156,9 @@ class Telegram:
         dialogs, messages = [], []
         for pid in pids:
             x, found = self.rows[pid], self.history[pid]
-            dialogs.append(t.Dialog(utils.get_peer(pid), found[-1].id if found else 0, x.read_to, int(x.known), x.unread, x.mentions,
+            top = found[-1].id if found else 0
+            dialogs.append(t.Dialog(utils.get_peer(pid), top, x.read_to, top * x.known if isinstance(x.known, bool) else x.known,
+                                    x.unread, x.mentions,
                                     0, 0, t.PeerNotifySettings(mute_until=x.until), pinned=x.pinned,
                                     unread_mark=x.marked, folder_id=1 if x.archived else 0 if x.pinned else None))
             messages += found[-1:]
@@ -274,6 +277,16 @@ class Telegram:
             raise errors.MessageIdInvalidError(r)
         self.later[pid] = [m for m in have if m.id not in r.id]
         return t.Updates([t.UpdateDeleteScheduledMessages(utils.get_peer(pid), r.id)], [], [], NOW, 1)
+
+    def DeleteMessagesRequest(self, r):
+        """Both kinds: a large group numbers its messages separately, all other chats share one count and are not named."""
+        large = isinstance(getattr(r, 'channel', None), t.InputChannel) and utils.get_peer_id(r.channel)
+        gone = 0
+        for pid, found in self.history.items():
+            if pid == large or not large and pid > -1000000000000:
+                left = [m for m in found if m.id not in r.id]
+                gone, found[:] = gone + len(found) - len(left), left
+        return tl.messages.AffectedMessages(1, gone)
 
     def EditMessageRequest(self, r):
         m = next(m for m in self.history[self.pid(r.peer)] if m.id == r.id)

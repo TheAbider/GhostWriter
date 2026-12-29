@@ -8,7 +8,7 @@ import time
 
 import uvicorn
 
-from . import __version__, doors, guard, login, paths
+from . import __version__, doors, guard, login, news, paths
 from .account import Account
 from .app import Hub, build
 from .outbox import Outbox
@@ -33,18 +33,21 @@ async def serve():
     logging.getLogger('telethon.client.users').setLevel(logging.INFO)       # for the pauses Telegram asks for
     os.umask(0o077)
     store = Store(paths.PRIVATE, paths.CONFIG)
+    for version in news.NEWS:
+        store.new_since(version)
     hub, state = Hub(None, store, None), {'text': 'starting', 'well': True, 'at': 0.0, 'since': time.monotonic()}
 
     async def prepare(account):
-        """Fetches the small pictures of the stickers once a day, each of them only once."""
+        """Once a day, slowly: fetches the small pictures of new stickers, and counts the messages in chats that went quiet."""
         while True:
             await asyncio.sleep(60)
             try:
                 came, failed = await account.prepare()
                 if came or failed:
                     print(f'stickers: fetched {came} small pictures' + (f', {failed} failed' if failed else ''), flush=True)
+                await account.gone_quiet(30, patience=600)
             except Exception as e:
-                print(f'stickers: could not fetch pictures ({type(e).__name__})', flush=True)
+                print(f'the daily work was not finished ({type(e).__name__})', flush=True)
             await asyncio.sleep(24 * 3600)
 
     async def let_go(why):

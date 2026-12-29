@@ -9,6 +9,7 @@ It logs in as you, the same way Telegram Desktop does. It isn't a bot, and it's 
 - Messages can go out later, at a time you approved with them.
 - Voice messages are turned into text on your own machine, in 25 European languages and without a GPU.
 - Your client can look at photos, videos, stickers, and GIFs. It can send your own stickers, your saved GIFs, and photos or files you put into your Saved Messages.
+- It keeps track of what you told people you'd do, who you left on read, and who you haven't talked to in a while.
 - You can set chats that never get a message, chats that stay hidden, words you never use, and daily limits.
 
 ## Setup
@@ -78,25 +79,27 @@ The messages then go out one at a time. If the other person wrote something new 
 
 Scheduled messages are handed to Telegram, so they go out even if the server is off by then. Until then you can take them back.
 
+Deleting one of your own messages works the same way. The box shows the text and says that it will be deleted for everybody.
+
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `inbox` | Chats with unread messages, people first, and whose birthday it is |
-| `read_chats` | Messages from up to 12 chats at once, or from certain days, with voice messages as text |
+| `inbox` | Chats with unread messages, people first. Above them: what you told people you'd do, and birthdays. It can also list people you used to write with a lot but haven't in 30 days or more |
+| `read_chats` | Messages from up to 12 chats at once, or from certain days, with voice messages as text. It also says if a person has seen your last message |
 | `search_messages`, `find_chat` | Searches all chats for words, or finds a person or group by name |
 | `look` | Photos, stickers, GIFs, videos (six frames and a transcript), and stories people replied to |
 | `wait_for_news` | Waits until somebody writes or a group mentions you, then says who |
-| `left_on_read` | People who wrote last and got no answer from you, not even a reaction |
+| `left_on_read` | People who wrote last and got no answer from you, not even a reaction. If that's on purpose, you can take them off the list until they write again |
 | `saved_files` | The photos, videos, and files in your Saved Messages, so they can be sent. Nothing else in there is shown |
 | `stickers`, `saved_gifs` | Finds your stickers and saved GIFs |
-| `owner_notes`, `write_note` | Your instructions and notes about people, stored on your server |
-| `send_messages` | Sends what you approved, now or later: texts, direct replies, photos, files, stickers, GIFs, reactions, edits of your own messages, or just "mark as read" |
+| `owner_notes`, `write_note` | Your instructions, notes about people, and what you promised them, stored on your server |
+| `send_messages` | Sends what you approved, now or later: texts, direct replies, photos, files, stickers, GIFs, reactions, edits of your own messages, or just "mark as read". It can also delete one of your own messages for everybody |
 | `show_form_again` | Shows a form again that you closed or never saw |
 | `send_status`, `stop_sending` | Shows what was sent, or stops what hasn't gone out yet |
 | `unschedule` | Takes back a scheduled message |
 
-It can't delete chats or messages (except its own scheduled ones), forward, join, leave, block, pay, or change settings. The server [refuses those requests](ghostwriter/guard.py) even if a bug asks for them.
+It can only delete single messages that you wrote and approved for deletion, and its own scheduled ones. It can't delete chats, forward, join, leave, block, pay, or change settings. The server [refuses those requests](ghostwriter/guard.py) even if a bug asks for them.
 
 ## Rules
 

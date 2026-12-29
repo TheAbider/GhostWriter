@@ -2,6 +2,7 @@
 lines of a message start with "    | ", a name that could be mistaken for something else is put in quotes, and invisible
 characters are removed. Hidden in a stranger's message they could talk to the reader behind the owner's back; hidden in an
 approved message they could carry something out that the owner never saw."""
+import datetime
 import functools
 import re
 import unicodedata
@@ -127,6 +128,12 @@ def videos(m):
     return [v for v in found if not (own and own.title and v in YOUTUBE.findall(own.url))]
 
 
+def when(date, tz, now):
+    """A moment in the owner's timezone, with its year if that isn't this one."""
+    at = date.astimezone(tz)
+    return f'{at:%a %d %b}{f" {at:%Y}" * (at.year != datetime.datetime.fromtimestamp(now, tz).year)} {at:%H:%M}'
+
+
 def clock(seconds):
     seconds = int(seconds or 0)
     return f'{seconds // 60}:{seconds % 60:02d}'
@@ -247,7 +254,7 @@ def story(item, whose, tz):
     return f'{whose} story from {item.date.astimezone(tz):%a %d %b %H:%M}: {kind}' + (f', "{said}"' if said else '')
 
 
-def message(m, tz, me, replied=None, story='', heard='', drafted=False, titles=()):
+def message(m, tz, now, me, replied=None, story='', heard='', drafted=False, titles=()):
     """One message: "#551 Fri 26 Dec 21:03 Jake: text [photo]", with further lines of its text indented."""
     parts = ['[drafted here]'] if drafted else []
     if m.action is not None:
@@ -274,8 +281,7 @@ def message(m, tz, me, replied=None, story='', heard='', drafted=False, titles=(
     if m.edit_date and not m.edit_hide:
         parts.append('[edited]')
     parts.append(reactions(m))
-    when = f'{m.date.astimezone(tz):%a %d %b %H:%M}' if m.date else '?'
-    return f'#{m.id} {when} {author(m, me)}: ' + ' '.join(p for p in parts if p)
+    return f'#{m.id} {when(m.date, tz, now) if m.date else "?"} {author(m, me)}: ' + ' '.join(p for p in parts if p)
 
 
 def preview(m, me):

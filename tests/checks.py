@@ -53,13 +53,13 @@ import jwt  # noqa: E402
 import mcp  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
 from mcp.types import ElicitResult  # noqa: E402
-from telethon import errors, functions as f, types as t  # noqa: E402
+from telethon import errors, functions as f, types as t, utils  # noqa: E402
 from telethon.crypto import AES, AuthKey  # noqa: E402
 from telethon.network.mtprotostate import MTProtoState  # noqa: E402
 
 import fake_telegram as fake  # noqa: E402
-from ghostwriter import (account as reader, app, doors, guard, keys, login, media, outbox, rules as owner, server as whole,  # noqa: E402
-                     speech, view, worker as shed)
+from ghostwriter import (account as reader, app, doors, guard, keys, login, media, news, outbox, rules as owner,  # noqa: E402
+                         server as whole, speech, view, worker as shed)
 from ghostwriter.account import Account  # noqa: E402
 from ghostwriter.outbox import Outbox, Outgoing, Refused  # noqa: E402
 from ghostwriter.store import Store  # noqa: E402
@@ -180,6 +180,11 @@ class World:
         return [(n, guard.peer_id(r.peer), getattr(r, 'message', None)) for n, r in zip(self.tg.names(), self.tg.got)
                 if n in WRITES]
 
+    def gone(self):
+        """What would have been deleted, as (large group or None, numbers, for everybody)."""
+        return [(guard.peer_id(getattr(r, 'channel', None)), r.id, getattr(r, 'revoke', True))
+                for n, r in zip(self.tg.names(), self.tg.got) if n == 'DeleteMessages']
+
     def states(self):
         return [e['state'] for e in self.store.logged(24 * 7).values()]
 
@@ -223,6 +228,8 @@ async def _(w):
                        ('search_messages', {'text': 'me', 'chat': w.room, 'only_owner': True}), ('stickers', {}),
                        ('stickers', {'pack': 'cats'}), ('stickers', {'find': 'cat'}), ('saved_gifs', {}), ('stop_sending', {}),
                        ('write_note', {'text': 'likes cats', 'chat': JAKE}), ('saved_files', {}), ('left_on_read', {}),
+                       ('inbox', {'which': 'left_on_read'}), ('inbox', {'which': 'gone_quiet', 'days': 1}),
+                       ('write_note', {'chat': JAKE, 'promise': 'call them', 'due': '2026-12-31', 'done': True, 'nudge': False}),
                        ('read_chats', {'chats': [SAM, w.room], 'since': '2026-12-01', 'until': '2026-12-31'}),
                        ('search_messages', {'text': 'you', 'since': '2026-12-01'}), ('look', {'chat': 30, 'messages': [look]})):
         out = await w.call(tool, **args)
@@ -1037,8 +1044,10 @@ async def _(w):
     w.t += 2 * 3600 + 60
     w.tg.wrong = [('GetBirthdaysRequest', errors.ServerError(None, 'X', 500))]
     must((await w.call('inbox')).startswith('7 chats'), 'a short problem at Telegram only removes these lines')
+    await w.call('write_note', chat=JAKE, promise='call them')
     out = (await w.call('inbox')).split('\n')
-    must(out[:2] == ['birthday today: Sam (@sam_a) | id 18 | person', 'birthday tomorrow: Sam | id 19 | person'], out)
+    must(out[:3] == ['promise 1 to Jake Smith (id 11), no date: call them', 'birthday today: Sam (@sam_a) | id 18 | person',
+                     'birthday tomorrow: Sam | id 19 | person'], out)
     must(w.tg.names().count('GetBirthdays') == 3, w.tg.names())
     w.t += 7 * 3600
     await w.call('inbox')
@@ -1149,6 +1158,242 @@ async def _(w):
         must('youtu.be/kkkkkkkkkkk\n' in await w.call('read_chats', chats=[JAKE]))
     finally:
         reader.EXTRA_WAIT = most
+
+
+# what the owner promised, chats they are done with, seen or not, who has gone quiet, what is new
+
+@check('promises: the most urgent first, at the top of inbox and in owner_notes, until they are done')
+async def _(w):
+    for chat, promise, due, said in (
+            (JAKE, 'send the pictures', None, 'no date'), (ROBIN, 'call them', '2026-12-26', 'due today'),
+            (SAM, 'bring\nthe key ', '2026-12-25', 'OVERDUE, it was due Fri 25 Dec'),
+            (SAM2, 'pay them back', '2026-12-27 18:00', 'due tomorrow 18:00'),
+            (w.room, 'pick a date', '2026-12-26 21:59', 'OVERDUE, it was due today 21:59'),
+            (NEVER, 'book a table', '2027-01-02', 'due Sat 02 Jan 2027')):
+        out = await w.call('write_note', chat=chat, promise=promise, due=due)
+        must(re.fullmatch(rf'on the list: promise \d to [\w ]+, {said}: {" ".join(promise.split())}', out), out)
+    want = ['promise 3 to Sam (id 18), OVERDUE, it was due Fri 25 Dec: bring the key',
+            'promise 5 to Meetup (id -1000000000022), OVERDUE, it was due today 21:59: pick a date',
+            'promise 2 to Robin (id 12), due today: call them', 'promise 4 to Sam (id 19), due tomorrow 18:00: pay them back',
+            'promise 6 to Rowan (id 13), due Sat 02 Jan 2027: book a table',
+            'promise 1 to Jake Smith (id 11), no date: send the pictures']
+    for _ in range(2):
+        out = (await w.call('inbox')).split('\n')
+        must(out[:6] == want and out[6].startswith('7 chats'), out)
+        out = await w.call('owner_notes')
+        must('## What the owner told people they would do\n- ' + '\n- '.join(want) + '\n' in out, out)
+        await w.up()                                            # after a restart too
+    must(await w.call('write_note', promise_done=5) == 'off the list: promise 5 to Meetup, pick a date')
+    await w.up()
+    for n in (5, 0):
+        must(f'there is no promise {n}' in await w.call('write_note', promise_done=n))
+    out = await w.call('write_note', chat=JAKE, promise='Send the pictures', due='2026-12-26 23:00')
+    must(out == 'on the list: promise 1 to Jake Smith, due today 23:00: Send the pictures', 'the same one again gets the new date', out)
+    out = (await w.call('inbox')).split('\n')
+    must([x.split(' to ')[0] for x in out[:5]] == [f'promise {n}' for n in (3, 1, 2, 4, 6)] and '7 chats' in out[5], out)
+    w.rules(RULES | {'hide': [{'id': JAKE}]})
+    must('pictures' not in await w.call('inbox') + await w.call('owner_notes') + await w.call('write_note', promise_done=1))
+    must('promise 7 to ' in await w.call('write_note', chat=ROBIN, promise='water the plants'), 'a number is never used twice')
+    must('promise 8 to Sam' in await w.call('write_note', chat=SAM, promise='water the plants'), 'the same thing to somebody else')
+    must('due' not in await w.call('inbox', which='left_on_read'))
+
+
+@check("write_note: what makes no sense is refused before anything is saved, and an empty text next to it doesn't remove the note")
+async def _(w):
+    await w.call('write_note', chat=JAKE, text='likes cats')
+    for args, why in (({}, 'say what to save'), ({'chat': JAKE}, 'say what to save'),
+                      ({'chat': JAKE, 'text': 'x', 'due': '2026-12-31'}, 'due needs a promise'),
+                      ({'promise': 'x'}, 'say which chat'), ({'done': True}, 'say which chat'),
+                      ({'nudge': False, 'text': 'x'}, 'say which chat'),
+                      ({'chat': JAKE, 'text': 'x', 'promise': 'y', 'due': 'soon'}, '"soon" is not a time like'),
+                      ({'chat': JAKE, 'text': 'x', 'promise_done': 4}, 'no promise 4'),
+                      ({'chat': w.room, 'text': 'x', 'done': True}, 'only people'), ({'chat': w.room, 'nudge': False}, 'only people'),
+                      ({'chat': HIDDEN, 'promise': 'x'}, 'there is no chat'), ({'chat': JAKE, 'promise': 'x' * 201}, 'promise')):
+        out = await w.call('write_note', **args)
+        must(out.startswith('ERROR') and why in out, args, out)
+    must(w.store.note_on(JAKE) == 'likes cats' and not w.store.note_on('style') and not w.store.note_on(w.room), w.store.people)
+    must(not os.path.exists(f'{w.folder}/lists.json'))
+    for n, text in enumerate(('', '  '), 1):
+        await w.call('write_note', chat=JAKE, text=text, promise='x', due='')
+        await w.call('write_note', chat=JAKE, text=text, nudge=False)
+        await w.call('write_note', text=text, promise_done=n)
+    must(w.store.note_on(JAKE) == 'likes cats' and not w.store.lists['promises'])
+    must(os.stat(f'{w.folder}/lists.json').st_mode & 0o777 == 0o600)
+    out = await w.call('write_note', chat=JAKE, text='likes dogs', promise='x', nudge=True)
+    must(out == 'saved for Jake Smith\non the list: promise 3 to Jake Smith, no date: x\nJake Smith can be listed as gone quiet again', out)
+    must(w.store.note_on(JAKE) == 'likes dogs')
+    await w.call('write_note', chat=JAKE, text='')
+    must(not w.store.note_on(JAKE))
+    for n in range(29):
+        await w.call('write_note', chat=JAKE, promise=f'thing {n}')
+    must('there are 30 promises on the list already' in await w.call('write_note', chat=JAKE, promise='one more'))
+    must(len(w.store.lists['promises']) == 30)
+
+
+@check('done with a chat: off the lists until that person writes again, or the owner takes it back')
+async def _(w):
+    w.tg.rows[NEVER].unread = 0
+    out = (await w.call('inbox', which='left_on_read')).split('\n')
+    must([re.split(r' \| | \(', x)[0] for x in out if ' | id ' in x] == ['Sam', 'Sam', 'Rowan'], out)
+    must(await w.call('write_note', chat=SAM, done=True) == 'Sam stays off the lists until they write again')
+    for _ in range(2):
+        out = await w.call('left_on_read')
+        must('id 18' not in out and 'id 19' in out and 'id 18' not in await w.call('inbox', which='left_on_read'), out)
+        await w.up()
+    must('Sam (@sam_a) | id 18 | person [the owner is done with it] | read |' in await w.call('inbox', everything=True))
+    w.tg.say(SAM, 'hello again')
+    w.tg.rows[SAM].read_to = w.tg.last
+    must('id 18 | person | Sat 26 Dec' in await w.call('left_on_read'), await w.call('left_on_read'))
+    must((await w.call('write_note', chat=SAM, done=True)).startswith('Sam stays') and 'id 18' not in await w.call('left_on_read'))
+    must(await w.call('write_note', chat=SAM, done=False) == 'Sam is back on the lists' and 'id 18' in await w.call('left_on_read'))
+    # an unread one: only after it was read, here or by the owner
+    out = await w.call('write_note', chat=JAKE, done=True)
+    must('Jake Smith wrote something that nobody has read yet: read the chat first' in out, out)
+    await w.call('read_chats', chats=[JAKE])
+    must((await w.call('write_note', chat=JAKE, done=True)).startswith('Jake Smith stays'))
+    out = await w.call('inbox')
+    must('Jake' not in out and '\n5 chats with unread messages, and 1 more that the owner is done with\n' in f'\n{out}', out)
+    w.tg.say(JAKE, 'you there??')
+    out = await w.call('inbox')
+    must('Jake Smith (@jake) | id 11 | person | 2 unread' in out and '6 chats with unread messages\n' in out, out)
+    must('read the chat first' in await w.call('write_note', chat=JAKE, done=True))
+    w.tg.say(JAKE, 'I will call', out=True)
+    must((await w.call('write_note', chat=JAKE, done=True)).startswith('Jake Smith stays'), 'the owner answered, so they have read it')
+
+
+@check("seen or not: whether one person has seen the owner's last message, in the chat and in the lists; in a group nobody can tell")
+async def _(w):
+    first, last = 5005, w.tg.say(SAM, 'free tonight?', out=True).id
+    w.tg.rows[SAM].known = 5000
+    out = await w.call('read_chats', chats=[SAM, ROBIN, JAKE, w.room])
+    heads = [x for x in out.split('\n') if x.startswith('== ')]
+    must(heads == [f'== Sam (@sam_a) | id 18 | person | 0 unread | the owner\'s last message #{last}, not seen yet',
+                   f'== Robin (@robin_b) | id 12 | person | 1 unread | the owner\'s last message #{first}, seen',
+                   '== Jake Smith (@jake) | id 11 | person | 2 unread', '== Meetup | id -1000000000022 | group [muted] | 1 unread'], heads)
+    out = await w.call('inbox', everything=True)
+    must(re.search(r'Sam \(@sam_a\) \| id 18 \| person \| read \| Sat 26 Dec \d\d:\d\d "me: free tonight\?", not seen yet', out), out)
+    must(out.count('seen') == 1, out)
+    w.t += 60
+    w.tg.rows[SAM].known = last
+    must('"me: free tonight?", seen' in await w.call('inbox', everything=True))
+    must(f'#{last}, seen' in await w.call('read_chats', chats=[SAM]))
+    # not from a page that doesn't go down to the newest message, or that leaves out what was drafted here
+    out = await w.call('read_chats', chats=[ROBIN], before=5006) + await w.call('read_chats', chats=[ROBIN], only_owner=True)
+    must('last message' not in out, out)
+    ring = w.tg.say(SAM, 'x', out=True)
+    w.tg.history[SAM][-1] = t.MessageService(id=ring.id, peer_id=ring.peer_id, date=ring.date, action=t.MessageActionPhoneCall(5), out=True)
+    w.t += 60
+    out = await w.call('read_chats', chats=[SAM])
+    must(f'the owner\'s last message #{last}, seen' in out and 'seen' not in await w.call('inbox', everything=True), 'a call is no message', out)
+
+
+@check('gone quiet: people the owner wrote with a lot, both ways, where nobody has written for a while, the most messages first')
+async def _(w):
+    day = 1440
+
+    def talk(many, own, days):
+        return [{'text': f'line {n}', 'out': n % 100 < own, 'minutes': days * day + many - n} for n in range(many)]
+    bot = {'bot': True, 'bot_info_version': 1}
+    for n, name, much, kind, more in (
+            (30, 'Pia', (150, 40, 45), {}, {}), (31, 'Leo', (400, 20, 31), {}, {}), (32, 'Ida', (49, 40, 45), {}, {}),
+            (33, 'Ben', (300, 19, 45), {}, {}), (34, 'Zoe', (200, 50, 29), {}, {}), (35, 'Moe', (200, 50, 45), {}, {'archived': True}),
+            (36, 'Rowan B', (200, 50, 45), {}, {}), (37, 'Kim', (50, 25, 400), {}, {}), (38, 'Bot', (200, 50, 45), bot, {}),
+            (39, 'Eli', (200, 50, 45), {'deleted': True}, {})):
+        w.tg.add(fake.person(n, name, **kind), talk(*much), **more)
+    w.tg.add(fake.group(24, 'Old room'), talk(200, 50, 45))
+
+    async def quiet(**more):
+        out = (await w.call('inbox', which='gone_quiet', **more)).split('\n')
+        return out[0], [x.split(' |')[0] for x in out[1:]], out
+    head, names, out = await quiet()
+    must(names == ['Leo', 'Pia', 'Kim'], out)
+    must(head == '3 people the owner used to write with a lot, where nobody has written for 30 days', head)
+    must(out[1] == 'Leo | id 31 | person | 400 messages | Wed 25 Nov 21:59 "line 399"', out)
+    must(out[3].startswith('Kim | id 37 | person | 50 messages | Fri 21 Nov 2025 21:59 "'), out)
+
+    def asked():
+        found = sorted(guard.peer_id(r.peer) for r in w.tg.got if isinstance(r, f.messages.GetHistoryRequest))
+        must({type(r) for r in w.tg.got} <= guard.READING)
+        w.tg.got.clear()
+        return found
+    must(asked() == [30, 31, 32, 33, 37], 'one request for each quiet chat')
+    must((await quiet(days=28))[1] == ['Leo', 'Zoe', 'Pia', 'Kim'] and asked() == [34], 'what was counted is kept')
+    must((await quiet(days=100, limit=1))[0].startswith('1 person '))
+    head, names, _ = await quiet(limit=2)
+    must(names == ['Leo', 'Pia'] and 'showing the first 2' in head, head)
+    await w.up()
+    must((await quiet())[1] == ['Leo', 'Pia', 'Kim'] and not asked(), 'after a restart too')
+    must(os.stat(f'{w.folder}/counts.json').st_mode & 0o777 == 0o600)
+    must(await w.call('write_note', chat=31, nudge=False) == 'Leo is never listed as gone quiet anymore')
+    await w.call('write_note', chat=37, done=True)
+    must((await quiet())[1] == ['Pia'], await quiet())
+    must('## Not to be nudged when they have gone quiet\nLeo (id 31)\n' in await w.call('owner_notes'))
+    must('Leo | id 31 | person [not to be nudged]' in await w.call('find_chat', name='leo'))
+    must(await w.call('write_note', chat=31, nudge=True) == 'Leo can be listed as gone quiet again')
+    must((await quiet())[1] == ['Leo', 'Pia'] and 'Not to be nudged' not in await w.call('owner_notes'))
+    w.tg.say(31, 'hello stranger', out=True)
+    w.t += 60
+    must((await quiet())[1] == ['Pia'], 'somebody wrote')
+    asked()
+    w.t += 40 * 86400
+    out = '\n'.join((await quiet())[2])
+    must('Leo | id 31 | person | 401 messages |' in out and 31 in asked(), 'quiet again: counted again', out)
+
+
+@check('gone quiet: counting many chats never keeps the client waiting; the rest is counted later, and it stops when Telegram asks for a pause')
+async def _(w):
+    for n in range(4):
+        w.tg.add(fake.person(30 + n, f'P{n}'), [{'text': 'x', 'out': True, 'minutes': 45 * 1440}] * 120)
+    real = w.tg.GetHistoryRequest
+    w.tg.wrong = [('GetHistoryRequest', None), ('GetHistoryRequest', wait_error(errors.FloodWaitError, 900))]
+    out = (await w.call('inbox', which='gone_quiet')).split('\n')[0]
+    must(out == '1 person the owner used to write with a lot, where nobody has written for 30 days; '
+                '3 more chats are not counted yet: ask again in a minute', out)
+
+    async def never(_):
+        await asyncio.sleep(3600)
+    w.tg.GetHistoryRequest = never
+    try:
+        async with asyncio.timeout(5):
+            found, left = await w.account.gone_quiet(30, patience=0.2)
+        must(len(found) == 1 and left == 3, found, left)
+    finally:
+        w.tg.GetHistoryRequest = real
+    must((await w.account.gone_quiet(30))[1] == 0 and 'P3' in await w.call('inbox', which='gone_quiet') and max(w.slept) <= 0.5, w.slept)
+
+
+@check('what is new: after an update owner_notes shows it for a month, and inbox points to it for a week')
+async def _(w):
+    async def told():
+        return '## New here since ' in await w.call('owner_notes'), '(new here since ' in (await w.call('inbox')).split('\n')[-1]
+    must(await told() == (False, False), 'nothing is new on a new server')
+    await w.up()
+    must(await told() == (False, False), 'and that is remembered')
+    del w.store.state['news']
+    await w.read(JAKE)
+    await w.up()                                                # the folder of an older version, which never saved that
+    start = w.t
+    for days, want in ((0, (True, True)), (6, (True, True)), (7, (True, False)), (29, (True, False)), (30, (False, False))):
+        w.t = start + days * 86400
+        must(await told() == want, days, await told())
+        await w.up()
+    w.t = start
+    out = await w.call('owner_notes')
+    must('## New here since 26 Dec\nAll of this also works in chats' in out, out)
+    must((await w.call('inbox')).endswith('(new here since 26 Dec: owner_notes says what it is and how to use it, if you have not read it since)'))
+
+
+@check('what is new: every tool, argument, and field it names exists')
+async def _(w):
+    tools = {x.name: x.input_schema for x in await w.server.list_tools()}
+    names = {name: set(schema['properties']) for name, schema in tools.items()}
+    fields = set(tools['send_messages']['$defs']['Outgoing']['properties'])
+    for text in news.NEWS.values():
+        for name, given in re.findall(r'\b([a-z_]+)\(([^()]*)\)', text):
+            must(name in names and set(re.findall(r'\b(\w+)=', given)) <= names[name], name, given)
+        for given in re.findall(r'\{(.*?)\}', text):
+            must(set(re.findall(r'"(\w+)":', given)) <= fields, given)
+        must(set(re.findall(r'\w+_\w+', text)) <= set(names) | fields | names['write_note'] | {'gone_quiet'}, text)
 
 
 # files the owner hands over through their Saved Messages
@@ -1365,23 +1610,26 @@ def _():
 
 # the guard on its own
 
-@check('guard: out of all Telegram requests 29 can read, 9 can send, 8 can sign in, and every other one is refused')
+@check('guard: out of all Telegram requests 29 can read, 9 can send, 2 can delete one message, 8 can sign in, and every other one is refused')
 def _():
     kinds = [k for space in vars(f).values() if hasattr(space, '__name__') and 'telethon.tl.functions' in space.__name__
              for k in vars(space).values() if isinstance(k, type) and issubclass(k, fake.TLObject)] \
         + [k for k in vars(f).values() if isinstance(k, type) and issubclass(k, fake.TLObject)]
     kinds = {k for k in kinds if k.__name__.endswith('Request')}
-    passed = {'read': set(), 'send': set(), 'sign': set()}
+    passed = {'read': set(), 'send': set(), 'sign': set(), 'delete': set()}
     for kind in kinds - set(guard.WRAPPERS):
         r = kind.__new__(kind)
         r.peer = r.channel = t.InputPeerUser(JAKE, 1)
-        r.offline = True
+        r.offline = r.revoke = True
+        r.id = [5]
         for how in passed:
-            with guard.sending() if how == 'send' else contextlib.nullcontext(), contextlib.suppress(guard.NotAllowed):
+            with guard.sending() if how in ('send', 'delete') else contextlib.nullcontext(), \
+                    guard.unsending(JAKE, 5) if how == 'delete' else contextlib.nullcontext(), contextlib.suppress(guard.NotAllowed):
                 guard.check(r, signing=how == 'sign', refused=frozenset())
                 passed[how].add(kind)
     must(len(kinds) > 800 and passed['read'] == guard.READING and len(guard.READING) == 29, len(kinds))
     must(passed['send'] == guard.READING | guard.SENDING and len(guard.SENDING) == 9, passed['send'])
+    must(passed['delete'] == guard.READING | guard.SENDING | guard.DELETING and len(guard.DELETING) == 2, passed['delete'])
     must(passed['sign'] == guard.READING | guard.SIGNING and len(guard.SIGNING) == 8, passed['sign'])
 
 
@@ -1403,6 +1651,30 @@ def _():
     must(not refuses(f.messages.SendMessageRequest(t.InputPeerSelf(), 'x')))
     back = f.messages.DeleteScheduledMessagesRequest(t.InputPeerUser(JAKE, 1), [5])
     must(refuses(back, sending=False) and not refuses(back, frozenset({JAKE})), 'taking one back sends nothing')
+
+
+@check('guard: a message is only deleted if it was announced together with its chat, alone, for everybody, and never in a refused chat')
+def _():
+    room, large = t.InputPeerChat(40), t.InputChannel(22, 1)
+
+    def gone(ids=(5,), revoke=True):
+        return f.messages.DeleteMessagesRequest(list(ids), revoke=revoke)
+    in_large = f.channels.DeleteMessagesRequest(large, [5])
+    must(refuses(gone()) and refuses(in_large), 'in an approved batch, but not announced')
+    with guard.unsending(JAKE, 5):
+        must(not refuses(gone()) and refuses(gone(), sending=False) and refuses(gone(), frozenset({JAKE})) and refuses(gone(), None))
+        must(refuses(gone([6])) and refuses(gone([5, 6])) and refuses(gone([])))
+        must(refuses(gone(revoke=False)) and refuses(gone(revoke=None)))
+        must(refuses(in_large), 'the same number in a large group is another message')
+        must(refuses(f.messages.DeleteHistoryRequest(t.InputPeerUser(JAKE, 1), 5, revoke=True)))
+    must(refuses(gone()), 'over again')
+    with guard.unsending(utils.get_peer_id(room), 5):
+        must(not refuses(gone()) and refuses(gone(), frozenset({utils.get_peer_id(room)})))
+    with guard.unsending(-1000000000022, 5):
+        must(not refuses(in_large) and refuses(in_large, frozenset({-1000000000022})))
+        must(refuses(gone()), 'one in a large group, requested without naming it')
+        must(refuses(f.channels.DeleteMessagesRequest(t.InputChannel(23, 1), [5])))
+        must(refuses(f.channels.DeleteMessagesRequest(large, [6])))
 
 
 @check('guard: the account is never shown as online')
@@ -1634,6 +1906,14 @@ BAD = (                 # what is refused, the messages, part of the reason
     ('a GIF nobody has looked at', [msg(gif='gif/555123456')], 'look at gif/555123456 first'),
     ('a first message that is not marked as one', [msg(NEW, 'Newcomer', text='hi')], 'set "first": true'),
     ('a message wrongly marked as a first one', [msg(text='x', first=True)], 'not the first message'),
+    ("deleting somebody else's message", [msg(unsend=5001)], "#5001 is not the owner's own message"),
+    ("deleting a message that doesn't exist", [msg(ROBIN, 'Robin', unsend=4)], 'no message #4'),
+    ('deleting a message in the wrong chat', [msg(unsend=5005)], 'no message #5005 in this chat'),
+    ('deleting together with a text', [msg(ROBIN, 'Robin', unsend=5005, text='x')], 'exactly one of'),
+    ('deleting with a reply', [msg(ROBIN, 'Robin', unsend=5005, reply_to=5004)], 'unsend only takes the number'),
+    ('deleting on a schedule', [msg(ROBIN, 'Robin', unsend=5005, send_at='2026-12-31 12:00')],
+     'only a text, files, a sticker, or a GIF can be scheduled'),
+    ('deleting with a quote', [msg(ROBIN, 'Robin', unsend=5005, quote='mine')], 'a quote needs reply_to'),
     ('an unknown field', [msg(text='x', loudly=True)], 'loudly'),
     ('no messages at all', [], 'messages'),
 )
@@ -1647,7 +1927,7 @@ def refusal(name, messages, why):
             await w.call('read_chats', chats=[c])
         w.tg.got.clear()
         out = await w.send(*messages)
-        must('ERROR' in out and why in out and not w.forms and not w.wrote() and not w.states(), out, w.wrote())
+        must('ERROR' in out and why in out and not w.forms and not w.wrote() and not w.gone() and not w.states(), out, w.wrote())
 
 
 for case in BAD:
@@ -2077,6 +2357,93 @@ async def _(w):
 NEW_YEAR = '2026-12-31 23:59'
 
 
+@check("unsend: one of the owner's own messages is deleted for everybody after approval, and nothing else happens")
+async def _(w):
+    small = w.tg.add(t.Chat(41, 'Small room', t.ChatPhotoEmpty(), 5, fake.NOW, 1),
+                     ['hi all', {'text': 'wrong room\nsorry', 'out': True}], unread=1)
+    wrong = w.tg.history[small][-1].id
+    await w.read(JAKE, ROBIN, w.room, small)
+    left = sum(map(len, w.tg.history.values()))
+    out = await w.send(msg(ROBIN, 'Robin', unsend=5005))
+    form, boxes = w.forms[-1].message, list(w.forms[-1].requested_schema['properties'].values())
+    must(form == "Delete one of your messages for everybody? Uncheck anything you don't want." and len(boxes) == 1, w.forms)
+    must(w.titles() == ['Robin: DELETE your message from Sat 26 Dec 12:05 for everybody: "mine"'] and boxes[0]['default'] is True, w.titles())
+    must(w.gone() == [(None, [5005], True)] and not w.wrote(), w.tg.names())
+    must('ReadHistory' not in w.tg.names() and w.tg.names()[-1] == 'UpdateStatus', w.tg.names())
+    must('Robin: delete the message from Sat 26 Dec 12:05 -> deleted' in out and w.states() == ['deleted'], out)
+    w.tg.got.clear()
+    await w.send(msg(small, 'Small room', unsend=wrong), msg(w.room, 'Meetup', unsend=5016), msg(text='nice'),
+                 msg(ROBIN, 'Robin', text='bye'))
+    must(w.forms[-1].message == 'Send these 2 messages from your Telegram account, and delete 2 of your messages for everybody? '
+         "Uncheck anything you don't want. You can change a text in the field below it.", w.forms[-1].message)
+    must(w.gone() == [(None, [wrong], True), (w.room, [5016], True)] and len(w.wrote()) == 2, w.gone())
+    must(sum(map(len, w.tg.history.values())) == left - 3 + 2)
+    must(not [m for h in w.tg.history.values() for m in h if m.id in (5005, wrong, 5016)])
+    kept = open(f'{w.folder}/sent.jsonl').read()
+    must('wrong room' not in kept and '"mine"' not in kept, 'the text is not kept here either', kept)
+    must('\n2 of at most 1000 messages sent' in await w.call('owner_notes'), await w.call('owner_notes'))
+    must('there is no message #5005' in await w.send(msg(ROBIN, 'Robin', unsend=5005)))
+
+
+@check('unsend: nothing is deleted without approval, after the message was changed, or against the rules')
+async def _(w):
+    await w.read()
+    for answer in (but(1), no(w), no(w, 'decline'), lambda form: {}):
+        out = await w.send(msg(ROBIN, 'Robin', unsend=5005), answer=answer)
+        must(not w.gone() and not w.states() and '-> deleted' not in out, out)
+    w.tg.history[ROBIN][1].message = 'mine, and more'
+    must('-> deleted' in await w.send(msg(ROBIN, 'Robin', unsend=5005)), 'the form shows it as it is now')
+    mine = w.tg.say(JAKE, 'typo', out=True)
+    real = w.tg.SendMessageRequest
+
+    def change(r):
+        mine.message = 'a tyop'
+        return real(r)
+    w.tg.SendMessageRequest = change
+    await w.read()
+    out = await w.send(msg(ROBIN, 'Robin', text='nice'), msg(unsend=mine.id))
+    must('the message it deletes was changed or deleted' in out and w.states()[-2:] == ['sent', 'held'] and not w.gone(), out)
+    w.tg.SendMessageRequest = real
+    out = await w.send(msg(unsend=mine.id), answer=lambda form: w.tg.say(JAKE, 'what?') and form)
+    must('-> deleted' in out, 'a new message in the chat makes no difference', out)
+    mine, done = w.tg.say(JAKE, 'again', out=True), len(w.gone())
+    out = await w.send(msg(unsend=mine.id), msg(ROBIN, 'Robin', text='bye'),
+                       answer=lambda form: w.rules(RULES | {'never': [{'id': JAKE}]}) or form)
+    must('never wants to message this chat' in out and len(w.gone()) == done and w.states()[-1] == 'sent', out)
+    keep(w, photo(71))
+    out = await w.send(msg(fake.ME, 'Saved Messages', unsend=w.tg.last))
+    must('the owner deletes things in Saved Messages themselves' in out and len(w.gone()) == done, out)
+
+
+@check("unsend: it says so if Telegram deletes nothing or doesn't answer, and it doesn't count toward the limits")
+async def _(w):
+    w.rules(RULES | {'limits': {'day': 1}})
+    ids = [w.tg.say(JAKE, f'oops {n}', out=True).id for n in range(4)]
+    await w.read()
+    real, w.tg.DeleteMessagesRequest = w.tg.DeleteMessagesRequest, lambda r: fake.tl.messages.AffectedMessages(1, 0)
+    out = await w.send(msg(unsend=ids[0]))
+    must('-> failed (Telegram deleted nothing: check the chat)' in out and w.states() == ['failed'], out)
+    w.tg.DeleteMessagesRequest = real
+    w.tg.wrong = [('DeleteMessagesRequest', errors.MessageDeleteForbiddenError)]
+    must('Telegram does not allow deleting this message for everybody' in await w.send(msg(unsend=ids[1])))
+    w.tg.wrong = [('DeleteMessagesRequest', ConnectionError('gone'))]
+    out = await w.send(msg(unsend=ids[2]))
+    must('-> unknown (something went wrong while sending it (ConnectionError): check the chat' in out, out)
+    w.tg.wrong = [('UpdateStatusRequest', ConnectionError('gone'))]
+    must('-> deleted' in await w.send(msg(unsend=ids[3])) and w.states()[-1] == 'deleted', 'a problem after it makes no difference')
+    must('-> sent' in await w.send(msg()) and '\n1 of at most 1 messages' in await w.call('owner_notes'), w.states())
+
+    async def never(_):
+        await asyncio.sleep(3600)
+    last = w.tg.say(JAKE, 'oops', out=True).id
+    w.tg.UpdateStatusRequest, most, outbox.SEND_MOST = never, outbox.SEND_MOST, 0.2
+    try:
+        await w.send(msg(unsend=last))
+    finally:
+        outbox.SEND_MOST = most
+    must(w.states()[-1] == 'deleted' and w.account.broken, 'Telegram stops answering after it', w.states())
+
+
 @check('a scheduled message is handed to Telegram for that time, and does not mark the chat as read')
 async def _(w):
     await w.read()
@@ -2225,6 +2592,7 @@ async def _(w):
     w.rules(RULES | {'limits': {'day': 1}})
     await w.read()
     await w.send(msg(mark_read=True), msg(ROBIN, 'Robin', mark_read=True))
+    must('\n0 of at most 1 messages sent' in await w.call('owner_notes'), await w.call('owner_notes'))
     await w.send(msg(), answer=lambda b: w.tg.say(JAKE, 'wait') and b)
     w.tg.wrong.append(('SendMessageRequest', errors.UserIsBlockedError))
     await w.send(msg(ROBIN, 'Robin', text='x'))
@@ -3162,7 +3530,7 @@ async def _():
         args, env = driver(folder, port, 'login', TWOSTEP='1')
         out, code = await asyncio.to_thread(type_in, args, env, '123', fake_hash, '+15550100', '1', '2', '3')
         must(code == 1 and 'Telegram refused: PhoneCodeInvalid' in out, out)
-        must(sorted(os.listdir(folder)) == ['direct.sock', 'driver.py', 'rules.json'], os.listdir(folder), out)
+        must(sorted(os.listdir(folder)) == ['direct.sock', 'driver.py', 'rules.json', 'state.json'], os.listdir(folder), out)
         out, code = await asyncio.to_thread(type_in, args, env, 'abc', '123', 'short', fake_hash, '+15550100', '', '00000', ' ', '12345',
                                             '', 'wordfish', 'swordfish')
         must('That should be a number' in out and 'exactly 32' in out and 'code is wrong' in out and 'password is wrong' in out, out)

@@ -10,9 +10,11 @@ new connection bypasses it). So this is the one place that decides, no matter wh
   sending   only inside `with sending():`, which only outbox.py uses: a message, a sticker, GIF, photo, or file, an album, an
             edit, a reaction, "read up to here", and going offline again. Never to a chat in `refused`, and not at all until that
             list is set. Taking back a scheduled message is allowed there too, whatever that list says: it sends nothing.
+  deleting  only in there too, and only the one message that `with unsending(chat, number):` names, for everybody. Telegram's own
+            request names no chat, just a number, so the chat is checked here.
   signing   only for the client that the login and logout commands use.
 
-Everything else is refused here: deleting, joining, leaving, blocking, forwarding, calls, payments, settings, sessions.
+Everything else is refused here: joining, leaving, blocking, forwarding, calls, payments, settings, sessions, deleting chats.
 """
 import contextlib
 import contextvars
@@ -38,6 +40,7 @@ SENDING = frozenset((
     f.messages.SendReactionRequest, f.messages.ReadHistoryRequest, f.channels.ReadHistoryRequest,
     f.messages.DeleteScheduledMessagesRequest, f.account.UpdateStatusRequest,
 ))
+DELETING = frozenset((f.messages.DeleteMessagesRequest, f.channels.DeleteMessagesRequest))
 SIGNING = frozenset((
     f.auth.SendCodeRequest, f.auth.ResendCodeRequest, f.auth.SignInRequest, f.account.GetPasswordRequest,
     f.auth.CheckPasswordRequest, f.auth.ExportLoginTokenRequest, f.auth.ImportLoginTokenRequest, f.auth.LogOutRequest,
@@ -48,6 +51,7 @@ SELF = 'self'                                           # the account's own Save
 
 _sending = contextvars.ContextVar('sending', default=False)
 _hurried = contextvars.ContextVar('hurried', default=False)
+_unsending = contextvars.ContextVar('unsending', default=(None, None))
 asking = contextvars.ContextVar('asking', default='')   # what the library is asking for: its own log names the wrapping alone
 
 
@@ -62,6 +66,16 @@ def sending():
         yield
     finally:
         _sending.reset(token)
+
+
+@contextlib.contextmanager
+def unsending(chat, number):
+    """In here this one message in this chat can be deleted, and no other."""
+    token = _unsending.set((chat, number))
+    try:
+        yield
+    finally:
+        _unsending.reset(token)
 
 
 @contextlib.contextmanager
@@ -84,6 +98,15 @@ def peer_id(peer):
         return None
 
 
+def _deletes_in(request, chat):
+    """The chat a deletion is about: the one it names, or, if it names none, the one it was announced for. Large groups and
+    channels number their messages separately, so there the same number would be a message in some other chat."""
+    if type(request) is f.channels.DeleteMessagesRequest:
+        return peer_id(request.channel)
+    large = isinstance(chat, int) and utils.resolve_id(chat)[1] is t.PeerChannel
+    return None if large or request.revoke is not True else chat
+
+
 def check(request, *, signing=False, refused=None):
     """Raise NotAllowed unless this request may be sent right now."""
     while isinstance(request, WRAPPERS):                # a request can be wrapped in others: the inner one counts
@@ -93,7 +116,7 @@ def check(request, *, signing=False, refused=None):
         return
     if signing and kind in SIGNING:
         return
-    if kind not in SENDING:
+    if kind not in SENDING | DELETING:
         raise NotAllowed(f'{name} is not something this server does')
     if not _sending.get():
         raise NotAllowed(f'{name} is only sent as part of an approved batch')
@@ -101,7 +124,13 @@ def check(request, *, signing=False, refused=None):
         if request.offline is not True:
             raise NotAllowed('this server never shows the account as online')
         return
-    to = peer_id(request.channel if kind is f.channels.ReadHistoryRequest else request.peer)
+    if kind in DELETING:
+        chat, number = _unsending.get()
+        to = _deletes_in(request, chat)
+        if number is None or to != chat or list(request.id) != [number]:
+            raise NotAllowed('only the one message that was approved can be deleted, and only for everybody')
+    else:
+        to = peer_id(request.channel if kind is f.channels.ReadHistoryRequest else request.peer)
     if to is None:
         raise NotAllowed(f'{name} does not name a chat')
     if kind is f.messages.DeleteScheduledMessagesRequest:
