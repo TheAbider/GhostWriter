@@ -1940,14 +1940,274 @@ async def _(w):
     must('this is a channel' in await w.send(msg(w.news, 'News', text='x')) and not w.forms)
 
 
-@check('refused before the form is shown: a chat that was not read here in the last twelve hours')
+@check('refused before the form is shown: a chat that was never read here')
 async def _(w):
-    must('read the chat first' in await w.send(msg()) and not w.forms)
-    await w.read(JAKE)
-    w.t += 12 * 3600 + 60
-    must('read the chat first' in await w.send(msg()) and not w.forms)
+    must('read the chat first, then answer: it was never read here' in await w.send(msg()) and not w.forms)
     await w.read(JAKE)
     must('-> sent' in await w.send(msg()))
+
+
+@check('a chat that was read long ago can be answered as long as nobody has written there since, whatever is sent')
+async def _(w):
+    theirs = w.tg.history[JAKE][0].id
+    await w.read()
+    w.t += 40 * 86400
+    out = await w.send(msg(), msg(w.room, 'Meetup', text='see you'), msg(reaction='\U0001f44d', reply_to=theirs), msg(ROBIN, 'Robin', mark_read=True))
+    must(out.count('-> sent') == 4, out)
+    w.t += 86400
+    must('-> sent' in await w.send(msg(text='and one more')), 'a message sent from here since then is not a new one')
+    m = w.tg.say(JAKE, 'x')
+    w.tg.history[JAKE][-1] = t.MessageService(id=m.id, peer_id=m.peer_id, date=m.date, action=t.MessageActionPinMessage(), out=False)
+    w.t += 60
+    must('-> sent' in await w.send(msg(text='and the last')), 'and neither are Telegram\'s own lines in a chat')
+
+
+@check('refused before the form is shown: a chat with new messages that was read long ago, and the reason says when that was')
+async def _(w):
+    await w.read()                                              # Saturday, December 26, 10 PM in New York
+    w.t += 12 * 3600 - 60
+    w.tg.say(JAKE, 'you there?')
+    w.tg.say(w.room, 'who has the key?')
+    w.tg.say(ROBIN, 'I wrote this by hand', out=True)
+    everybody = msg(), msg(w.room, 'Meetup', text='see you'), msg(ROBIN, 'Robin', text='nice')
+    out = await w.send(*everybody)
+    must(len(w.forms) == 1 and w.states() == ['held', 'sent', 'held'] and out.count('since the chat was read here (Sat 26 Dec 22:00))\n') == 2, 'until then the form is shown', out)
+    await w.read()                                              # and again on Sunday, a minute before 10 AM
+    w.t += 12 * 3600 + 60
+    w.tg.say(JAKE, 'you there?')
+    w.tg.say(w.room, 'who has the key?')
+    w.tg.say(w.room, 'and who has the car?')
+    w.tg.say(ROBIN, 'I wrote this by hand', out=True)
+    out = await w.send(*everybody)
+    must(len(w.forms) == 1 and '\nmessage 1 (Jake Smith): 1 new message came in since the chat was read here (Sun 27 Dec 09:59)\n' in out, out)
+    must('\nmessage 2 (Meetup): 2 new messages came in since the chat was read here (Sun 27 Dec 09:59)\n' in out, out)
+    must('\nmessage 3 (Robin): the owner has written there since the chat was read here (Sun 27 Dec 09:59)\n' in out, out)
+
+
+CAME = '\n\nWhat was written there since it was last read. It counts as read here now, but not on Telegram. '
+
+
+@check('when a message is held back, the answer shows what came in and counts it as read here, so the text can be fixed and sent again right away')
+async def _(w):
+    await w.read()
+    out = await w.send(msg(text='dinner on Friday?'), msg(text='or on Saturday?'), msg(ROBIN, 'Robin', text='nice'), msg(w.room, 'Meetup', text='see you'),
+                       answer=lambda b: [w.tg.say(JAKE, 'I moved to Rome'), w.tg.say(JAKE, 'so no dinner'), w.tg.say(w.room, 'typed by the owner', out=True),
+                                         setattr(w.tg.rows[JAKE], 'unread', 7)] and b)
+    top = w.tg.history[JAKE][-1].id
+    must(w.states() == ['held', 'held', 'sent', 'held'] and out.count(CAME) == 1 and out.count('== Jake Smith') == 1, out)
+    told = out.split(CAME)[1]
+    must(re.findall(r'Jake Smith: (.*)', told) == ['I moved to Rome', 'so no dinner'] and ' me: typed by the owner' in told, told)
+    must('how was the trip' not in told and 'Robin' not in told and 'older unread' not in told, 'only what is new', told)
+    must('== Jake Smith (@jake) | id 11 | person | 7 unread' in told, 'the chat as it is now', told)
+    must(w.store.seen(JAKE) == (top, w.t, 0) and w.hub.outbox.came(w.hub.outbox.batches.values()) == {}, w.store.seen(JAKE))
+    must(not [r for r in w.tg.got if isinstance(r, f.messages.ReadHistoryRequest) and guard.peer_id(r.peer) == JAKE], 'never on Telegram')
+    must(CAME not in await w.call('send_status'), 'it is only shown once')
+    w.tg.got.clear()
+    must((await w.send(msg(text='dinner in Rome?'), msg(w.room, 'Meetup', text='see you then'))).count('-> sent') == 2, w.states())
+    must([r.max_id for r in w.tg.got if isinstance(r, f.messages.ReadHistoryRequest)] == [top], 'once the answer is sent, the chat is marked as read up to there')
+
+
+@check('what came in is also shown when nothing can be sent, and for messages left out of a form')
+async def _(w):
+    await w.read()
+    w.t += 3 * 86400
+    w.tg.say(JAKE, 'I moved to Rome')
+    out = await w.send(msg())
+    must('ERROR' in out and 'Nothing was sent, and the owner was not asked:\nmessage 1 (Jake Smith): 1 new message came in since' in out and not w.forms, out)
+    must(CAME in out and ' Jake Smith: I moved to Rome\n' in out, out)
+    must('-> sent' in await w.send(msg(text='Rome!')), 'and that counted as read')
+    w.t += 3 * 86400
+    w.tg.say(JAKE, 'come over')
+    out = await w.send(msg(text='gladly'), msg(ROBIN, 'Robin', text='nice'))
+    must('Left out:\nmessage 1 (Jake Smith): 1 new message came in since the chat was read here (Tue 29 Dec ' in w.forms[-1].message, w.forms[-1].message)
+    must('come over' not in w.forms[-1].message and 'Robin: nice -> sent' in out and CAME in out and ' Jake Smith: come over\n' in out, out)
+    w.t += 3 * 86400
+    w.tg.say(JAKE, 'hello?')
+    out = await w.send(msg(text='gladly!'), msg(ROBIN, 'Robin', text='nice!'), answer=but(2))
+    must('the owner checked nothing' in out and ' Jake Smith: hello?\n' in out, out)
+
+
+@check('what came in is also shown when the form was open past the twelve hours')
+async def _(w):
+    for mode in ('auto', 'legacy'):                             # the client calls again with the approval, or it arrives in the same call
+        await w.read()
+        w.forms.clear()
+        w.t += 12 * 3600 - 60
+        out = await w.send(msg(), mode=mode, answer=lambda b: w.tg.say(JAKE, 'I moved to Rome') and setattr(w, 't', w.t + 120) or b)
+        must('Nothing was sent:\nmessage 1 (Jake Smith): 1 new message came in since' in out and CAME in out and ' Jake Smith: I moved to Rome\n' in out, mode, out)
+        must(len(w.forms) == 1 and [x.open for x in w.hub.outbox.forms.values()] == [False], mode, w.hub.outbox.forms)
+        must('-> sent' in await w.send(again={}, mode=mode) and len(w.forms) == 2 and not w.hub.outbox.forms, 'shown again, it is sent: what came in counts as read', mode)
+        w.t += 86400
+
+
+@check('of more than forty new messages the newest are shown, and the chat stays unread on Telegram for the ones that were not')
+async def _(w):
+    await w.read()
+    out = await w.send(msg(), answer=lambda b: [w.tg.say(JAKE, f'line {n}') for n in range(50)] and b)
+    told = re.findall(r'Jake Smith: line (\d+)', out.split(CAME)[1])
+    must(told == [str(n) for n in range(10, 50)] and w.store.seen(JAKE)[2] == w.tg.history[JAKE][-40].id, told, w.store.seen(JAKE))
+    w.tg.rows[JAKE].unread, w.tg.got[:] = 52, []
+    out = await w.send(msg(text='so much'))
+    must('-> sent (left unread: it has older messages' in out and not any(isinstance(r, f.messages.ReadHistoryRequest) for r in w.tg.got), out)
+
+
+@check('the client learns what happened to a batch even if what came in can\'t be shown, and then that does not count as read')
+async def _(w):
+    await w.read()
+    seen, real = w.store.seen(JAKE), w.tg.GetPeerDialogsRequest
+
+    def fail(r):
+        if w.states()[-1] == 'sent':
+            raise errors.FloodWaitError(r, 900)
+        return real(r)
+    w.tg.GetPeerDialogsRequest = fail
+    out = await w.send(msg(), msg(ROBIN, 'Robin', text='nice'), answer=lambda b: w.tg.say(JAKE, 'wait') and b)
+    must('Jake Smith: hey, good to hear from you -> held (' in out and 'Robin: nice -> sent' in out, out)
+    must('(some of what came in could not be shown: use read_chats)' in out and w.store.seen(JAKE) == seen, out)
+    w.tg.GetPeerDialogsRequest = real
+    local = app.LOCAL_CALL.set(True)
+    try:
+        must(' Jake Smith: wait\n' in await w.call('send_status') and w.store.seen(JAKE) == seen, 'a look on the server itself does not count')
+    finally:
+        app.LOCAL_CALL.reset(local)
+    must(' Jake Smith: wait\n' in await w.call('send_status', batch='1226-220000') and w.store.seen(JAKE)[0] > seen[0], 'the next call shows it')
+
+
+@check('send_status for one batch shows only that one: no others, nothing scheduled, and no waiting for what is still being sent elsewhere')
+async def _(w):
+    await w.read()
+    await w.send(msg(text='one'), msg(text='later', send_at=NEW_YEAR))
+    w.t += 86400
+    await w.send(msg(ROBIN, 'Robin', text='two'))
+    first, second = w.hub.outbox.batches
+    out = await w.call('send_status', batch=second)
+    must(out == f'batch {second}\n  1. Robin: two -> sent', out)
+    out = await w.call('send_status', batch=first, hours=1)
+    must(out == f'batch {first}\n  1. Jake Smith: one -> sent\n  2. Jake Smith: later -> scheduled for Thu 31 Dec 23:59', 'however old it is', out)
+    must(await w.call('send_status', batch='0101-000000') == 'there was no batch 0101-000000 in the last week')
+    gate, real = asyncio.Event(), w.tg.SendMessageRequest
+
+    async def slow(r):
+        await gate.wait()
+        return real(r)
+    w.tg.SendMessageRequest = slow
+    third = asyncio.create_task(w.send(msg(text='three')))
+    await asyncio.sleep(0.2)
+    async with asyncio.timeout(2):
+        must('still being sent' not in await w.call('send_status', batch=second))
+    most, app.IDLE_MOST = app.IDLE_MOST, 0.2
+    try:
+        async with asyncio.timeout(5):
+            out = await w.call('send_status', batch=list(w.hub.outbox.batches)[-1], wait=180)
+    finally:
+        app.IDLE_MOST = most
+    must(out.endswith('\n1 still being sent: ask again'), 'it never waits longer than a call may take', out)
+    gate.set()
+    await third
+
+
+@check('a scheduled message is marked in inbox and send_status once something was written in that chat')
+async def _(w):
+    await w.read()
+    rid, long = '1226-220000', 'happy new year, I miss our dinners by the lake and the long way home'
+    await w.send(msg(text=long, send_at=NEW_YEAR), msg(ROBIN, 'Robin', text='happy new year', send_at=NEW_YEAR),
+                 msg(w.room, 'Meetup', text='cheers to all', send_at=NEW_YEAR), msg(w.tg.me.id, 'Saved Messages', text='call mom', send_at=NEW_YEAR))
+    head = (await w.call('read_chats', chats=[JAKE])).split('\n')[1]
+    must(head == f'scheduled here: message 1 of batch {rid}, Thu 31 Dec 23:59, Jake Smith: {long}', head)
+    must('scheduled' not in await w.call('read_chats', chats=[SAM]))
+
+    async def marked():
+        w.t += 60
+        inbox, status = await w.call('inbox'), await w.call('send_status')
+        must('could not be checked' not in inbox + status and status.count('4 scheduled (') == 1, inbox, status)
+        found = {n: x for n, x in re.findall(r'message (\d) of batch \S+ (to .*)', inbox)}
+        return found, {n: x for n, x in re.findall(r'batch \S+, message (\d): .*? \| BUT something was written there since: (.*)', status)}
+    must(await marked() == ({}, {}), 'nothing was written yet')
+    await w.send(msg(text='by the way'))
+    pin = w.tg.say(ROBIN, 'x')
+    w.tg.history[ROBIN][-1] = t.MessageService(id=pin.id, peer_id=pin.peer_id, date=pin.date, action=t.MessageActionPinMessage(), out=False)
+    must(await marked() == ({}, {}), 'a message sent from here is not a new one, and neither are Telegram\'s own lines')
+    w.tg.say(JAKE, 'I am asleep by ten', date=fake.NOW + datetime.timedelta(days=1))
+    w.tg.say(w.room, 'typed by the owner', out=True, date=fake.NOW + datetime.timedelta(days=1))
+    inbox, status = await marked()
+    must(set(inbox) == set(status) == {'1', '3'}, inbox, status)
+    must(inbox['1'] == f'to Jake Smith (id 11), Thu 31 Dec 23:59: "{long}" | Sun 27 Dec 22:00 "I am asleep by ten"', inbox)
+    must('me: typed by the owner' in inbox['3'] and status['1'] == 'Sun 27 Dec 22:00 "I am asleep by ten"', inbox, status)
+    must((await w.call('inbox')).startswith('2 scheduled messages go to a chat where something was written since. '))
+    must(' | BUT something was written there since: Sun 27 Dec' in await w.call('send_status', batch=rid))
+    await w.read(JAKE)
+    inbox, status = await marked()
+    must(set(inbox) == {'3'} and status['1'].endswith('"I am asleep by ten", read here'), 'read here: not in the inbox anymore, but still in send_status', inbox, status)
+    must('-> sent' in await w.send(msg(text='sleep well')))
+    inbox, status = await marked()
+    must(set(inbox) == {'3'} and status['1'] == 'Sun 27 Dec 22:00 "I am asleep by ten", read here', 'also when an answer was sent from here after it', status)
+    w.rules(RULES | {'hide': [{'id': w.room}]})
+    must('typed by the owner' not in str(await marked()), 'a hidden chat shows nothing')
+    await w.call('unschedule', batch=rid, message=1)
+    w.t += 60
+    must('BUT something' not in await w.call('send_status') and 'scheduled message' not in await w.call('inbox'), 'taken back')
+
+
+@check('a message scheduled before version 1.3 is marked by its time, and Telegram is only asked once for each new message')
+async def _(w):
+    await w.read()
+    await w.send(msg(text='happy new year', send_at=NEW_YEAR), msg(ROBIN, 'Robin', text='happy new year', send_at=NEW_YEAR))
+    with open(w.store.path('sent.jsonl'), encoding='utf-8') as file:
+        old = [json.loads(line) for line in file]
+    must([e['seen'] for e in old if e['state'] == 'queued'] == [w.tg.history[JAKE][-1].id, w.tg.history[ROBIN][-1].id], old)
+    with open(w.store.path('sent.jsonl'), 'w', encoding='utf-8') as file:
+        file.writelines(json.dumps({k: x for k, x in e.items() if k != 'seen'}) + '\n' for e in old)
+    await w.up()
+    w.tg.say(ROBIN, 'written before it was scheduled', date=fake.NOW - datetime.timedelta(minutes=1))
+    w.tg.say(JAKE, 'new', date=fake.NOW + datetime.timedelta(minutes=5))
+    w.t += 600
+    await w.call('read_chats', chats=[JAKE])
+    await w.send(msg(text='ok'))
+    w.tg.history[JAKE][-1].date = fake.NOW + datetime.timedelta(minutes=10)
+    for n in (1, 0, 0):
+        w.t += 60
+        w.tg.got.clear()
+        out = await w.call('send_status')
+        must(out.count('BUT something') == 1 and '"new", read here' in out and w.tg.names().count('GetHistory') == n, w.tg.names(), out)
+    w.tg.say(JAKE, 'newer', date=fake.NOW + datetime.timedelta(minutes=15))
+    w.t += 60
+    w.tg.got.clear()
+    must('"newer"' in await w.call('send_status') and 'GetHistory' not in w.tg.names(), 'the last message in the list of chats is enough')
+
+
+@check('checking the chats of scheduled messages never keeps inbox or send_status from answering, and both say what could not be checked')
+async def _(w):
+    await w.read()
+    await w.send(msg(text='happy new year', send_at=NEW_YEAR), msg(ROBIN, 'Robin', text='happy new year', send_at=NEW_YEAR), msg(text='and good night', send_at=NEW_YEAR))
+    w.tg.say(ROBIN, 'new')
+    await w.send(msg(text='and now this'))
+    real, most = w.tg.GetHistoryRequest, app.MOVED_WAIT
+
+    async def never(r):
+        await asyncio.sleep(3600)
+
+    def refuse(r):
+        raise errors.FloodWaitError(r, 900)
+    try:
+        app.MOVED_WAIT = 0.2
+        for how in (never, refuse):
+            w.tg.GetHistoryRequest = how
+            w.t += 60
+            out = await w.call('inbox')
+            must('(3 scheduled messages could not be checked for that: ask again in a minute)' in out, out)
+            must('Robin (@robin_b)' in out and 'ERROR' not in out, out)
+            must('\n(3 scheduled messages could not be checked for new ones: ask again in a minute)' in await w.call('send_status'))
+    finally:
+        w.tg.GetHistoryRequest, app.MOVED_WAIT = real, most
+    out = await w.call('inbox')
+    must('could not be checked' not in out and '1 scheduled message goes to a chat where' in out, out)
+
+    def gone(r):
+        raise ConnectionError('no way to Telegram')
+    w.tg.GetDialogsRequest = gone
+    w.t += 60
+    out = await w.call('send_status')
+    must('3 scheduled (' in out and 'and now this -> sent' in out and '\n(3 scheduled messages could not be checked' in out, 'the log is enough for the rest', out)
 
 
 @check('the same text twice to one chat: the second one is left out')
@@ -2095,7 +2355,7 @@ async def _(w):
     await w.read(w.room)
     out = await w.send(msg(w.room, 'Meetup', text='again'), answer=lambda b: [
         w.tg.say(w.room, *how) for how in (('I am late', True), *[('hurry',)] * 30)] and b)
-    must('the owner has written there in the meantime' in out and not w.wrote(), out)
+    must('the owner has written there since the chat was read here' in out and not w.wrote(), out)
 
 
 @check('a chat with older unread messages that were never shown here stays unread after the answer, and the form says so')
@@ -2146,7 +2406,7 @@ async def _(w):
         out = await real(name, arguments, **answered)
     must(len(calls) == 2 and len(w.wrote()) == 1 and len(w.hub.outbox.batches) == 1, calls, out)
     r, asked = w.hub.outbox, [Outgoing(**msg(text='yes'))]
-    key, (items, left) = r.key(asked), await r.examine(asked)
+    key, (items, left, _) = r.key(asked), await r.examine(asked)
     form = r.form(asked, items, left)[1]
     yes = form(**{k: x.default for k, x in form.model_fields.items()})
     must(r.answered(items, key, yes) == (items, []) and not left)
@@ -2228,7 +2488,7 @@ async def _(w):
 async def _(w):
     await w.read()
     r, asked = w.hub.outbox, [Outgoing(**msg(text='yes'))]
-    key, (items, left) = r.key(asked), await r.examine(asked)
+    key, (items, left, _) = r.key(asked), await r.examine(asked)
 
     def yes():
         form = r.form(asked, items, left)[1]
@@ -2250,6 +2510,7 @@ async def _(w):
     out = await w.send(msg(), mode='legacy', answer=lambda form: w.rules(RULES | {'never': [{'id': JAKE}]}) or form)
     must('ERROR' in out and 'Nothing was sent:\nmessage 1 (Jake Smith): the owner never wants to message' in out and not w.wrote(), out)
     must([x.open for x in w.hub.outbox.forms.values()] == [False], w.hub.outbox.forms)
+    must('Nothing was sent, and the owner was not asked:\n' in await w.send(msg(), mode='legacy') and len(w.forms) == 1, 'a closed form asks nothing')
     w.rules(RULES)
     must('-> sent' in await w.send(again={}, mode='legacy') and len(w.forms) == 2)
 
@@ -2455,7 +2716,8 @@ async def _(w):
     must('Jake Smith: happy new year! -> scheduled for Thu 31 Dec 23:59\n' in out and w.states() == ['scheduled', 'sent'], out)
     must([guard.peer_id(r.peer) for r in w.tg.got if isinstance(r, f.messages.ReadHistoryRequest)] == [ROBIN], w.tg.names())
     out = await w.call('send_status')
-    must('\nscheduled (unschedule takes one back)\n  batch 1226-220000, message 1: Thu 31 Dec 23:59 | Jake Smith: happy new year!' in out, out)
+    must('\n1 scheduled (unschedule takes one back)\n  batch 1226-220000, message 1: Thu 31 Dec 23:59 | Jake Smith: happy new year!' in out, out)
+    must(out.startswith('batch 1226-220000\n  2. Robin: nice -> sent\n1 scheduled') and out.count('happy new year!') == 1, 'a scheduled message is listed once', out)
     must(await w.call('stop_sending') == '0 messages were held back; 1 more are scheduled: send_status lists them, unschedule takes one back')
     must('2 of at most' in await w.call('owner_notes'), 'both count toward the daily limit')
     w.rules(RULES | {'limits': {'day': 2}})
@@ -2664,7 +2926,7 @@ async def _(w):
     w.store.rest(5)                                             # a shorter one doesn't replace a longer one
     must('stop writing for a while' in await w.send(msg(w.room, 'Meetup', text='x')) and not w.forms)
     w.store.state['rest_until'] = 0
-    ready, _ = await w.hub.outbox.examine([Outgoing(**msg())])
+    ready, *_ = await w.hub.outbox.examine([Outgoing(**msg())])
     w.store.rest(w.t + 1800)                                    # it starts between approval and the first message
     late = w.hub.outbox.add(ready)
     await late.done.wait()

@@ -2,6 +2,24 @@
 
 Versions follow [semver](https://semver.org). Patch versions fix bugs, minor versions add features, and major versions need a change on your side.
 
+## 1.3.0
+
+New:
+
+- When a message is held back because somebody wrote in the meantime, your client sees what came in. That counts as read here, but not on Telegram, so the text can be fixed and sent again right away.
+- If somebody writes in a chat where a message is scheduled, `inbox` and `send_status` point it out. `read_chats` shows what is scheduled in a chat.
+- `send_status` can show just one batch.
+- There are finished images on GitHub, so you don't have to build them anymore. `git pull && docker compose up -d` updates. With `--build` it still builds them on your machine.
+
+Changed:
+
+- A chat that was read here days ago can be answered as long as nobody has written there since. If somebody has, the refusal says when it was last read.
+- `send_status` lists each scheduled message once.
+
+Fixed:
+
+- If a message was refused after you had approved it, the answer no longer claims that you weren't asked.
+
 ## 1.2.0
 
 New:

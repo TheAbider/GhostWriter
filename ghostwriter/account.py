@@ -24,6 +24,7 @@ HEAR_LONGEST = 180              # seconds of audio; a longer one is only transcr
 BACK_MOST = 1000                # messages to search for the owner's own, or for those from a time range
 BIRTHDAYS = 6 * 3600            # seconds to reuse the birthdays
 ENDS = 600                      # and what people wrote last (left_on_read)
+NEWS_MOST = 40                  # messages to show of what came in while an answer was waiting
 MUCH, SHARE = 50, 20            # messages in a chat that count as a lot, and how many of the last hundred have to be the owner's
 COUNT_WAIT = 20                 # seconds to count them in one call; the rest is counted in the background
 EXTRA_MOST, EXTRA_WAIT = 5, 5   # links, and people whose stories are discussed, looked up in one call; seconds for each
@@ -70,7 +71,7 @@ class Account:
         self._chats, self._chats_at, self._default = {}, -1e9, {}
         self._contacts, self._contacts_at = {}, -1e9
         self._packs, self._lists, self._stories, self._heard, self._wrote = {}, {}, {}, {}, set()
-        self._titles, self._ends, self._birthdays = {}, {}, (None, -1e9, [])
+        self._titles, self._ends, self._moved, self._birthdays = {}, {}, {}, (None, -1e9, [])
         self._lock, self._of_lock, self._index_lock = asyncio.Lock(), asyncio.Lock(), asyncio.Lock()
 
     async def start(self):
@@ -230,11 +231,11 @@ class Account:
 
     # messages
 
-    async def messages(self, chat, limit, before=0, mine=False, since=None, until=None):
-        """(The newest messages, or the ones before a given message or from a time range, oldest first; how many of the owner's
-        own were left out because they were drafted here.) `mine`: only what the owner typed themselves."""
+    async def messages(self, chat, limit, before=0, mine=False, since=None, until=None, after=0):
+        """(The newest messages, or the ones before or after a given message or from a time range, oldest first; how many of the
+        owner's own were left out because they were drafted here.) `mine`: only what the owner typed themselves."""
         found, drafted = await self._own(chat, limit, since, until, offset_id=before) if mine else \
-            (await self._walk(chat.peer, limit, since, until, offset_id=before), 0)
+            (await self._walk(chat.peer, limit, since, until, offset_id=before, min_id=after), 0)
         return found[::-1], drafted
 
     async def _walk(self, peer, limit, since=None, until=None, **options):
@@ -272,9 +273,10 @@ class Account:
         found = await self.client.get_messages(chat.peer, ids=list(ids))
         return {m.id: m for m in found if m is not None}
 
-    async def lines(self, chat, messages, tz, until=0):
+    async def lines(self, chat, messages, tz, until=0, after=0):
         """The messages as text: what each one replies to, what is said in it, and where the unread ones start. Voice messages
-        are transcribed until this time (on our clock); transcripts made earlier are always included."""
+        are transcribed until this time (on our clock); transcripts made earlier are always included. Everything up to `after`
+        was read here before, so nothing is said about it."""
         have, stories = {m.id: m for m in messages}, await self.stories(chat, messages, tz)
         titles = await self.titles(messages)
         await self._hear_some(messages, until)
@@ -283,7 +285,7 @@ class Account:
             have |= await self.by_id(chat, sorted(set(missing))[-40:])
         out, marked = [], not chat.unread
         new = sum(not m.out and m.id > chat.read_to for m in messages)
-        if new < chat.unread and messages and messages[-1].id >= chat.top:
+        if new < chat.unread and messages and messages[-1].id >= chat.top and not after:
             out.append(f'({chat.unread - new} older unread messages not shown: before={messages[0].id} shows them)')
         for m in messages:
             if not marked and not m.out and m.id > chat.read_to:
@@ -297,13 +299,33 @@ class Account:
         """Whether one of the owner's messages was drafted here: they approved it, but the words are not their own."""
         return bool(m.out) and self.store.ours(chat.id, m)
 
-    async def news(self, chat, since):
+    async def news(self, chat, since, everybody=False):
         """What came into a chat after the message `since`: (how many from others, how many the owner typed). In a group somebody
-        is always writing, so only the owner's own messages count there."""
-        options = {'from_user': 'me'} if chat.kind == 'group' else {}
+        is always writing, so only the owner's own messages count there, unless `everybody` is set."""
+        options = {'from_user': 'me'} if chat.kind == 'group' and not everybody else {}
         found = [m async for m in self.client.iter_messages(chat.peer, limit=20, min_id=since, **options)]
         found = [m for m in found if m.action is None and not self.drafted(chat, m)]
         return sum(not m.out for m in found), sum(bool(m.out) for m in found)
+
+    async def moved(self, chat, entry):
+        """The newest message in a chat that was written after this one was scheduled, by anybody, but not one that was sent from
+        here. None if there is none. Telegram is only asked if the last message of the chat doesn't answer that, and only once
+        for each new message."""
+        def is_later(m):                                        # up to version 1.2 the log only had the time
+            return m.id > entry['seen'] if 'seen' in entry else m.date.timestamp() > entry['t']
+
+        def is_new(m):
+            return is_later(m) and m.action is None and not self.drafted(chat, m)
+        if not chat.last or not is_later(chat.last):
+            return None
+        if is_new(chat.last):
+            return chat.last
+        key = chat.id, entry.get('seen'), entry['t']
+        top, found = self._moved.get(key, (0, None))
+        if top != chat.top:
+            before = await self._walk(chat.peer, NEWS_MOST, min_id=entry.get('seen', 0))
+            self._moved[key] = chat.top, (found := next(filter(is_new, before), None))
+        return found
 
     async def skipped(self, chat, low):
         """Whether the chat has unread messages older than `low`, the oldest one that was read here."""

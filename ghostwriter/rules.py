@@ -24,7 +24,7 @@ LIMITS = {
     'first_day': 10,            # first messages to people there is no chat with yet, in 24 hours
     'same_text': 5,             # chats that can get the same text (over 20 characters), in 24 hours
     'links_day': 10,            # messages with a link, in 24 hours
-    'read_hours': 12,           # how recently a chat must have been read here before it can be answered
+    'read_hours': 12,           # after this many hours a chat with new messages has to be read again before it can be answered
 }
 # Telegram's own accounts: login codes arrive there, so they can't be read through this server
 SERVICE = frozenset((777000, 42777, 489000))

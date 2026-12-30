@@ -1,7 +1,7 @@
 # Your own Telegram account for an MCP client on this computer (see README.md):
 #
 #   cp -r config.example config
-#   docker compose up -d --build
+#   docker compose up -d
 #   docker compose exec server ghostwriter login
 #
 # To get voice messages as text: run "docker compose run --rm get-model", put COMPOSE_PROFILES=speech in .env, and run "up"
@@ -15,8 +15,9 @@ x-tight: &tight
   security_opt: ["no-new-privileges:true"]
 
 x-image: &image
+  image: ghcr.io/theabider/ghostwriter:1.3.0
+  pull_policy: missing                          # downloads it, or builds it here with "up --build"
   build: {context: ., target: server}
-  image: ghostwriter:1.2.0
 
 services:
   server:                                       # holds the login and only talks to Telegram
@@ -49,8 +50,9 @@ services:
 
   speech:                                       # transcribes voice messages: no network, no login
     <<: *tight
+    image: ghcr.io/theabider/ghostwriter-speech:1.3.0
+    pull_policy: missing
     build: {context: ., target: speech}
-    image: ghostwriter-speech:1.2.0
     profiles: [speech]
     container_name: ghostwriter-speech
     user: "10080:10079"

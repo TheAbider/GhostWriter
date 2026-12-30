@@ -49,7 +49,7 @@ Stick to this order, so the login is in place before anything can be reached. Th
 2. In its advanced settings, turn on [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/) so a client can sign in. Only allow the redirect address your client documents, and leave localhost off unless your client runs there.
 3. Copy the application's audience tag (AUD). Your team name is the first part of `your-team.cloudflareaccess.com`.
 4. **Set up the tunnel.** Go to Networking > Tunnels and [create one](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/). From the command it shows you, you only need the long token. Don't add a route yet.
-5. Create a file called `.env` next to `compose.yaml` (git ignores it), then run `docker compose up -d --build`:
+5. Create a file called `.env` next to `compose.yaml` (git ignores it), then run `docker compose up -d`:
 
    ```
    COMPOSE_FILE=compose.yaml:compose.remote.yaml

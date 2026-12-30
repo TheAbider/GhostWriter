@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ig
  && pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore --no-deps --require-hashes --target /speech -r /speech.txt
 
 FROM base AS server
+LABEL org.opencontainers.image.source="https://github.com/TheAbider/GhostWriter" org.opencontainers.image.licenses="MIT"
 RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
     pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore --no-index --no-deps /wheels/*.whl \
  && pip uninstall -q -y --root-user-action=ignore pip

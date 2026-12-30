@@ -16,7 +16,7 @@ from pydantic import Field
 from telethon import errors
 
 from . import __version__, media, news, view
-from .account import HEAR_SECONDS, Unknown
+from .account import HEAR_SECONDS, NEWS_MOST, Unknown
 from .guard import NotAllowed
 from .outbox import DONE, QUIET, Outgoing, Refused
 from .rules import BadRules, BadTime, Rules, why_not, words
@@ -29,6 +29,8 @@ PICTURES_WAIT = 12                      # seconds to wait for the small pictures
 HEARD_MOST = 12_000                     # characters of transcripts in the same answer
 NOTES_MOST = 50_000                     # characters of all the notes on people before long ones are shortened
 PROMISES_MOST = 30                      # at once: it is meant to be a short list
+MOVED_WAIT, CAME_WAIT = 15, 20          # seconds to check the chats of scheduled messages, and to show what came in
+IDLE_MOST = 160                         # seconds send_status waits: together with those two it stays below the limit of a call
 SLOW = 20                               # seconds after which a call gets a line in the log
 ABOUT = """\
 This is one person's real Telegram account, with their real chats with friends.
@@ -234,7 +236,8 @@ def build(hub):
         days: Annotated[int, Field(ge=1, le=3650, description='left_on_read: how far back. gone_quiet: for how long')] = 30,
     ) -> str:
         """Chats with unread messages, like Telegram's Unread tab: people first, then groups, muted ones last. Above them: what
-        the owner promised to whom (remind them of it first), and contacts whose birthday is today or tomorrow."""
+        the owner promised to whom (remind them of it first), contacts whose birthday is today or tomorrow, and scheduled messages
+        to chats where something was written since. Tell the owner about those, because they may not fit anymore."""
         if which != 'unread':
             return await {'left_on_read': left_on_read, 'gone_quiet': gone_quiet}[which](days, limit)
         rules, chats = hub.ready(), await hub.account.chats(fresh=True)
@@ -248,6 +251,13 @@ def build(hub):
         out = promises(rules)
         out += [f'birthday {day}: {headline(chats.get(c.id, c), rules)}{f" | turning {age}" if age else ""}'
                 for c, day, age in await hub.account.birthdays(rules.tz)]
+        moved, left = await waiting_for(chats)
+        if fresh := {key: x for key, x in moved.items() if not known(x[0], x[2])}:
+            out.append(f'{len(fresh)} scheduled message{"s go" if len(fresh) > 1 else " goes"} to a chat where something was written since. '
+                       'Read it there, then leave the message as it is, or take it back with unschedule and send another:')
+            out += [f'  message {n} of batch {rid} to {view.named(c.name)} (id {c.id}), {hub.outbox.when(e)}: '
+                    f'"{view.one_line(e.get("text", ""), 160)}" | {said(c, m, rules)}' for (rid, n), (c, e, m) in fresh.items()]
+        out += [f'({left} scheduled messages could not be checked for that: ask again in a minute)'] if left else []
         done = [] if everything else [c for c in found if hub.store.is_done(c)]
         found = [c for c in found if c not in done]
         out += [f'{len(found)} chats' + ('' if everything else ' with unread messages')
@@ -257,9 +267,23 @@ def build(hub):
         return cut(out + [f'(new here since {day}: owner_notes says what it is and how to use it, if you have not read it since)'
                           for day, _ in new_here(rules, news.INBOX_DAYS)[:1]])
 
-    def known(c):
-        """Whether the newest message of a chat has already been read here."""
-        return c.top <= (hub.store.seen(c.id) or (0,))[0]
+    async def waiting_for(chats=None, rid=None):
+        """({(batch, number): (Chat, entry, the newest message there)} for the scheduled messages to chats where something was written
+        since they were scheduled; how many could not be checked)."""
+        out, left = {}, {key: e for key, e in hub.store.waiting().items() if rid in (None, key[0])}
+        with contextlib.suppress(errors.RPCError, ConnectionError, TimeoutError):   # an extra: nothing else may have to wait for it
+            async with asyncio.timeout(MOVED_WAIT):
+                chats = chats or (await hub.account.chats() if left else {})
+                for key, e in list(left.items()):
+                    c = chats.get(e['chat'])
+                    if c and hub.account.shown(c) and (m := await hub.account.moved(c, e)):
+                        out[key] = c, e, m
+                    del left[key]
+        return out, len(left)
+
+    def known(c, m=None):
+        """Whether the newest message of a chat, or this one, has already been read here."""
+        return (m.id if m else c.top) <= (hub.store.seen(c.id) or (0,))[0]
 
     def row(c, rules):
         count = f'{c.unread} unread' if c.unread else 'marked as unread' if c.marked else 'read'
@@ -334,34 +358,57 @@ def build(hub):
             if chat.kind == 'self':
                 raise ToolError('the owner\'s Saved Messages can\'t be read here')
             many = limit or (100 if begin or end else min(60, max(12, chat.unread + 4)))
-            found, drafted = await hub.account.messages(chat, many, before, only_owner, begin, end)
-            whole, note = len(found) < many, hub.store.note_on(chat.id)
-            head = f'== {headline(chat, rules)} | {chat.unread} unread'
-            own = next((m for m in reversed(found) if m.out and m.action is None), None)
-            if seen(chat, own) and found[-1].id >= chat.top:    # the page goes down to the newest message
-                head += f' | the owner\'s last message #{own.id}{seen(chat, own)}'
-            head += f'\nsaved note: {quoted(note)}' if note else ''
-            while True:
-                more = [f'(there may be more from that time: continue with before={found[0].id})'] if begin and found and not whole else []
-                more += [f'(not shown: {drafted} drafted here)'] if drafted else []
-                block = '\n'.join([head, *more, *(await hub.account.lines(chat, found, rules.tz, listen) or ['(no messages)']), ''])
-                if len(block) <= room or room < TEXT_MOST or len(found) < 2:
-                    break
-                found, whole = found[len(found) // 4 + 1:], False       # a single chat that is too long loses its oldest messages
-            if len(block) > room:
-                out.append(f'== {headline(chat, rules)}: left out, too much for one answer. Read it in a separate call.\n')
-                continue
-            out.append(block)
-            room -= len(block)
-            if only_owner or LOCAL_CALL.get() or end or begin and not found:
-                continue
-            low = min((m.id for m in found), default=0)         # what was shown counts as read here, but not on Telegram
-            whole = whole and not begin                         # anything older than the time range was not shown
-            if before:
-                hub.store.saw_older(chat.id, before, low, whole)
-            else:
-                hub.store.saw(chat.id, low, max((m.id for m in found), default=0), whole)
+            out.append(await page(chat, many, room, room == TEXT_MOST, listen, before, only_owner, begin, end))
+            room -= len(out[-1])
         return '\n'.join(out)
+
+    async def page(chat, many, room, alone, listen, before=0, only_owner=False, begin=None, end=None, after=0):
+        """One chat as text, oldest messages first. If it takes more than `room`, it loses its oldest messages (`alone`), or none of
+        it is shown. What is shown counts as read here, but not on Telegram."""
+        rules = hub.ready()
+        found, drafted = await hub.account.messages(chat, many, before, only_owner, begin, end, after)
+        whole, note = len(found) < many, hub.store.note_on(chat.id)
+        head = f'== {headline(chat, rules)} | {chat.unread} unread'
+        own = next((m for m in reversed(found) if m.out and m.action is None), None)
+        if seen(chat, own) and found[-1].id >= chat.top:        # the page goes down to the newest message
+            head += f' | the owner\'s last message #{own.id}{seen(chat, own)}'
+        head += ''.join(f'\n{x}' for x in hub.outbox.waits(chat)) + (f'\nsaved note: {quoted(note)}' if note else '')
+        while True:
+            more = [f'(there may be more from that time: continue with before={found[0].id})'] if begin and found and not whole else []
+            more += [f'(not shown: {drafted} drafted here)'] if drafted else []
+            block = '\n'.join([head, *more, *(await hub.account.lines(chat, found, rules.tz, listen, after) or ['(no messages)']), ''])
+            if len(block) <= room or not alone or len(found) < 2:
+                break
+            found, whole = found[len(found) // 4 + 1:], False
+        if len(block) > room:
+            return f'== {headline(chat, rules)}: left out, too much for one answer. Read it in a separate call.\n'
+        if only_owner or LOCAL_CALL.get() or end or begin and not found:
+            return block
+        low, top = (pick((m.id for m in found), default=after) for pick in (min, max))
+        whole = whole and not begin                             # anything older than the time range was not shown
+        if before:
+            hub.store.saw_older(chat.id, before, low, whole)
+        elif after:                                             # with nothing skipped, it continues where the last reading ended
+            hub.store.saw(chat.id, after if whole else low, top)
+        else:
+            hub.store.saw(chat.id, low, top, whole)
+        return block
+
+    async def came_in(new):
+        """What was written in these chats after they were read here, to go with a message that was held back because of it: the text
+        can be fixed and sent again right away. If this fails, the client still learns what happened to the batch."""
+        out, room = [], TEXT_MOST * 2 // 3
+        try:
+            async with asyncio.timeout(CAME_WAIT):
+                for chat, top in new.values():
+                    out.append(await page(await hub.account.again(chat), NEWS_MOST, room, not out,
+                                          hub.account.clock() + HEAR_SECONDS / 4, after=top))
+                    room -= len(out[-1])
+        except Exception as e:
+            print(f'what came in: {type(e).__name__}', flush=True)
+            out.append('(some of what came in could not be shown: use read_chats)')
+        return '\n\nWhat was written there since it was last read. It counts as read here now, but not on Telegram. Check whether the ' \
+            'text still fits, change it if it doesn\'t, and send it again:\n' + '\n'.join(out) if new else ''
 
     @tool('Search messages', reads)
     async def search_messages(
@@ -572,12 +619,19 @@ def build(hub):
 
     # sending
 
+    async def nothing(key, e):
+        """The answer when none of these messages can be sent: why, and what came in. Newer clients call a second time with the
+        owner's approval, so there may be an open form: that approval is used up then, but the form can be shown again."""
+        if asked := hub.outbox.is_open(key):
+            hub.outbox.closed(key, 'refused')
+        return ToolError(f'Nothing was sent{"" if asked else ", and the owner was not asked"}:\n{e}{await came_in(e.new)}')
+
     async def put(messages, ctx):
         """The owner's approval: a form in their client, a checkbox per message. Words in a call never count as approval."""
         try:
-            items, left = await hub.outbox.examine(messages)
+            items, left, _ = await hub.outbox.examine(messages)
         except Refused as e:
-            raise ToolError(f'Nothing was sent, and the owner was not asked:\n{e}') from None
+            raise await nothing(hub.outbox.key(messages), e) from None
         form = hub.outbox.form(messages, items, left)
         able = ctx.client_capabilities.elicitation if ctx.client_capabilities else None
         if able is None or (able.form is None and able.url is not None):
@@ -591,20 +645,20 @@ def build(hub):
         if not isinstance(answer, AcceptedElicitation):
             return hub.outbox.closed(key, answer.action)
         try:
-            items, left = await hub.outbox.examine(messages)
-        except Refused as e:                                    # that approval is used up, but the form can be shown again
-            hub.outbox.closed(key, 'refused')
-            raise ToolError(f'Nothing was sent:\n{e}') from None
+            items, left, new = await hub.outbox.examine(messages)
+        except Refused as e:
+            raise await nothing(key, e) from None
         items, other = hub.outbox.answered(items, key, answer.data)
         other = '\n'.join([''] + [f'not sent: {x}' for x in left] + other)
         if not items:
-            return 'Nothing was sent: the owner checked nothing that can be sent.' + other
+            return 'Nothing was sent: the owner checked nothing that can be sent.' + other + await came_in(new)
         found = hub.outbox.add(items)
         with contextlib.suppress(TimeoutError):                 # a short batch is done before this returns
             async with asyncio.timeout(12):
                 await found.done.wait()
         on = sum(i.state not in DONE for i in found.items)
-        return hub.outbox.report(found.id) + other + (f'\n{on} still being sent: send_status waits for them' if on else '')
+        return hub.outbox.report(found.id) + other + (f'\n{on} still being sent: send_status(batch="{found.id}") waits for them' if on else '') \
+            + await came_in(new | hub.outbox.came([found]))
 
     @plain
     async def ask(messages: list[Outgoing], ctx: Context) -> Elicit:
@@ -626,7 +680,8 @@ def build(hub):
         """Send a batch of messages, all in one call: texts, direct replies, photos, stickers, reactions, right away or
         scheduled. Also edits or deletes the owner's own messages. The owner gets a form with every exact text, can change a text
         there, and checks what goes out. Only that is sent, one message at a time at a human pace. A message that can't be sent
-        is left out of the form and named. Each chat must have been read here first."""
+        is left out of the form and named. Each chat must have been read here first; days ago is fine if nothing came in since.
+        If something did, that message is held back and the answer shows it: change the text if needed and send it again."""
         return await go(messages, answer)
 
     @tool('Show the form again', sends)
@@ -642,12 +697,20 @@ def build(hub):
     async def send_status(
         hours: Annotated[int, Field(ge=1, le=168)] = 24,
         wait: Annotated[int, Field(ge=0, le=180, description='wait up to this many seconds until everything is sent')] = 150,
+        batch: Annotated[str | None, Field(max_length=40, description='only this batch, by its name, like "1231-180502"')] = None,
     ) -> str:
-        """What happened to the messages of the last hours, once everything on its way is sent, and what is scheduled."""
+        """What happened to the messages of the last hours, once everything on its way is sent, and what came in where one was held
+        back. Below that, what is scheduled, marked if something was written in that chat since. With batch: only that one."""
         hub.ready()
-        await hub.outbox.idle(wait)
-        on = sum(i.state not in DONE for r in hub.outbox.batches.values() for i in r.items)
-        return cut(hub.outbox.report(hours=hours).split('\n') + ([f'{on} still being sent: ask again'] if on else []))
+        batches = [r for r in hub.outbox.batches.values() if batch in (None, r.id)]
+        await hub.outbox.idle(min(wait, IDLE_MOST), batches)
+        on = sum(i.state not in DONE for r in batches for i in r.items)
+        moved, left = await waiting_for(rid=batch)
+        marks = {key: f' | BUT something was written there since: {said(c, m, hub.account.rules)}{", read here" if known(c, m) else ""}'
+                 for key, (c, _, m) in moved.items()}
+        return cut(hub.outbox.report(batch, hours, marks).split('\n')
+                   + ([f'({left} scheduled messages could not be checked for new ones: ask again in a minute)'] if left else [])
+                   + ([f'{on} still being sent: ask again'] if on else [])) + await came_in(hub.outbox.came(batches))
 
     stops = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
 

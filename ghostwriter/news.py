@@ -5,6 +5,15 @@ A client may keep using the list of tools it got when the chat began. So everyth
 existed, and whoever knows about it can use it right away."""
 NOTES_DAYS, INBOX_DAYS = 30, 7
 NEWS = {
+    '1.3.0': '''\
+All of this also works in chats that were already open.
+- send_messages takes an answer to a chat that was read here days ago, as long as nobody has written there since: no need to read it \
+again. If it does refuse, it says when the chat was last read.
+- When a message is held back because somebody wrote in the meantime, the answer shows what came in and counts it as read here (never on \
+Telegram): change the text if needed and send it again right away.
+- A scheduled message is marked in inbox and send_status once something was written in that chat since, and read_chats says at the top of \
+a chat what is scheduled there. unschedule(batch="1231-180502", message=4) takes one back; then send another with the same send_at.
+- send_status(batch="1231-180502") shows only that batch, without everything that is scheduled.''',
     '1.2.0': '''\
 All of this also works in chats that were already open: pass these arguments even if your own list of tools doesn't show them yet.
 - Promises: write_note(chat=ID, promise="send the pictures", due="2026-12-31") keeps what the owner told somebody they would do (due \

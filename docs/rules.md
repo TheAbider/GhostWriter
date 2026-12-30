@@ -41,7 +41,7 @@ An unknown key or a wrong type makes the whole file invalid. That's on purpose: 
 | `first_day` | 10 | First messages to people you have no chat with yet, in 24 hours |
 | `same_text` | 5 | Chats that get the same text (over 20 characters), in 24 hours |
 | `links_day` | 10 | Messages with a link, in 24 hours |
-| `read_hours` | 12 | How recently a chat must have been read here before you can answer it |
+| `read_hours` | 12 | After this many hours, a chat with new messages has to be read again before you can answer it |
 
 `first_day`, `same_text`, and `links_day` are there because that's what spam looks like, and spam is what gets accounts limited.
 

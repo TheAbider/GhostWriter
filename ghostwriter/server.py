@@ -56,7 +56,7 @@ async def serve():
             state.pop('preparing').cancel()
         if outbox is not None:
             outbox.stop(why)
-            await outbox.idle(15)
+            await outbox.idle(15, list(outbox.batches.values()))
             outbox.end()
         if account is not None:
             with contextlib.suppress(TimeoutError):

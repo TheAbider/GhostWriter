@@ -21,8 +21,10 @@ You need Docker with Compose, and your own `api_id` and `api_hash` from <https:/
    ```bash
    git clone https://github.com/TheAbider/GhostWriter && cd GhostWriter
    cp -r config.example config
-   docker compose up -d --build
+   docker compose up -d
    ```
+
+   This downloads the finished images from GitHub, for 64-bit PCs and ARM. If you'd rather build them yourself, add `--build`.
 
    On Linux with a strict umask the server may not be able to read `config`. If so, run `chmod -R a+rX config`.
 
@@ -75,9 +77,9 @@ The server writes this form from exactly what it would send. It also tells you i
 
 If you close the form by accident, or your client doesn't show it, you can have it shown again for half an hour.
 
-The messages then go out one at a time. If the other person wrote something new in the meantime, or you did, that message is held back. When an answer is sent, its chat is marked as read up to the last message you were shown.
+The messages then go out one at a time. If the other person wrote something new in the meantime, or you did, that message is held back. Your client then sees what came in, so it can fix the text and ask you again. When an answer is sent, its chat is marked as read up to the last message you were shown.
 
-Scheduled messages are handed to Telegram, so they go out even if the server is off by then. Until then you can take them back.
+Scheduled messages are handed to Telegram, so they go out even if the server is off by then. Until then you can take them back. If somebody writes in that chat before the message goes out, `inbox` and `send_status` point it out, because the text may not fit anymore.
 
 Deleting one of your own messages works the same way. The box shows the text and says that it will be deleted for everybody.
 
@@ -85,8 +87,8 @@ Deleting one of your own messages works the same way. The box shows the text and
 
 | Tool | What it does |
 |---|---|
-| `inbox` | Chats with unread messages, people first. Above them: what you told people you'd do, and birthdays. It can also list people you used to write with a lot but haven't in 30 days or more |
-| `read_chats` | Messages from up to 12 chats at once, or from certain days, with voice messages as text. It also says if a person has seen your last message |
+| `inbox` | Chats with unread messages, people first. Above them: what you told people you'd do, birthdays, and scheduled messages that may not fit anymore. It can also list people you used to write with a lot but haven't in 30 days or more |
+| `read_chats` | Messages from up to 12 chats at once, or from certain days, with voice messages as text. It also says if a person has seen your last message, and what is scheduled there |
 | `search_messages`, `find_chat` | Searches all chats for words, or finds a person or group by name |
 | `look` | Photos, stickers, GIFs, videos (six frames and a transcript), and stories people replied to |
 | `wait_for_news` | Waits until somebody writes or a group mentions you, then says who |
@@ -96,7 +98,7 @@ Deleting one of your own messages works the same way. The box shows the text and
 | `owner_notes`, `write_note` | Your instructions, notes about people, and what you promised them, stored on your server |
 | `send_messages` | Sends what you approved, now or later: texts, direct replies, photos, files, stickers, GIFs, reactions, edits of your own messages, or just "mark as read". It can also delete one of your own messages for everybody |
 | `show_form_again` | Shows a form again that you closed or never saw |
-| `send_status`, `stop_sending` | Shows what was sent, or stops what hasn't gone out yet |
+| `send_status`, `stop_sending` | Shows what was sent and what is scheduled, or stops what hasn't gone out yet |
 | `unschedule` | Takes back a scheduled message |
 
 It can only delete single messages that you wrote and approved for deletion, and its own scheduled ones. It can't delete chats, forward, join, leave, block, pay, or change settings. The server [refuses those requests](ghostwriter/guard.py) even if a bug asks for them.
@@ -107,7 +109,7 @@ Your rules are in [`config/rules.json`](config.example/rules.json), and changes 
 
 These are always refused:
 
-- a chat that hasn't been read here in the last 12 hours (you can change that number)
+- a chat that was never read here, or that has new messages and was last read more than 12 hours ago (you can change that number)
 - bots and channels
 - archived chats, unless you asked for exactly that one
 - a name that doesn't match the chat
@@ -121,7 +123,7 @@ Optional. Download the speech model once (660 MB):
 docker compose run --rm get-model
 ```
 
-Then put `COMPOSE_PROFILES=speech` in a file called `.env` next to `compose.yaml` and run `docker compose up -d --build` again. It uses up to 2 GB of memory while it works.
+Then put `COMPOSE_PROFILES=speech` in a file called `.env` next to `compose.yaml` and run `docker compose up -d` again. It uses up to 2 GB of memory while it works.
 
 The model is NVIDIA's [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) in the [ONNX version by istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) (CC BY 4.0). Telegram can transcribe too, but that marks the message as played.
 
@@ -158,7 +160,7 @@ No trace.
 docker compose exec server ghostwriter health                              # is it working?
 docker compose exec server ghostwriter call send_status '{"hours": 48}'    # what was sent
 docker compose exec server ghostwriter logout                              # sign out at Telegram too
-git pull && docker compose up -d --build                                   # update
+git pull && docker compose up -d                                           # update
 ```
 
 `call` runs the reading tools and `stop_sending`, but it can't send. Check the [changelog](CHANGELOG.md) before you update.
