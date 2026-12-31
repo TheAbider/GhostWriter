@@ -157,10 +157,10 @@ No trace.
 ## Commands
 
 ```bash
-docker compose exec server ghostwriter health                              # is it working?
-docker compose exec server ghostwriter call send_status '{"hours": 48}'    # what was sent
-docker compose exec server ghostwriter logout                              # sign out at Telegram too
-git pull && docker compose up -d                                           # update
+docker compose exec server ghostwriter health                             # is it working?
+docker compose exec server ghostwriter call send_status '{"hours": 48}'   # what was sent
+docker compose exec server ghostwriter logout                             # sign out at Telegram
+git pull && docker compose up -d                                          # update
 ```
 
 `call` runs the reading tools and `stop_sending`, but it can't send. Check the [changelog](CHANGELOG.md) before you update.
@@ -170,9 +170,9 @@ git pull && docker compose up -d                                           # upd
 They run against a fake Telegram, so you don't need an account:
 
 ```bash
-docker build -t ghostwriter-speech:test --target speech .
-docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python ghostwriter-speech:test tests/checks.py
-docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python ghostwriter-speech:test tests/breaks.py -j 8
+docker build -t ghostwriter:test --target speech .
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python ghostwriter:test tests/checks.py
+docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python ghostwriter:test tests/breaks.py -j 8
 ```
 
 The second one breaks the code on purpose, one line at a time, and expects the first one to notice.

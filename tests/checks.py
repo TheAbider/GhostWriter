@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The tests. They run in the speech image, which has every package they need:
 
-  docker build -t ghostwriter-speech:test --target speech .
-  docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python ghostwriter-speech:test tests/checks.py [module.py]
+  docker build -t ghostwriter:test --target speech .
+  docker run --rm -v "$PWD:/w:ro" -w /w --entrypoint python ghostwriter:test tests/checks.py [module.py]
 
 With a module, the package is tested with that file instead of its own (breaks.py). ONLY=<part of a name> runs some of the
 checks, JOBS=<n> sets how many run in parallel (default 6).

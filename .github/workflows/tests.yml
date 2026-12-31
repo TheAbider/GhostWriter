@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IN_IMAGE: docker run --rm --network none -v ${{ github.workspace }}:/w:ro -w /w --entrypoint python ghostwriter-speech:test
+  IN_IMAGE: docker run --rm --network none -v ${{ github.workspace }}:/w:ro -w /w --entrypoint python ghostwriter:test
 
 jobs:
   checks:
@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
-      - run: docker build -t ghostwriter-speech:test --target speech .
+      - run: docker build -t ghostwriter:test --target speech .
       - run: $IN_IMAGE tests/checks.py
 
   breaks:                               # tests the tests, in parts
@@ -40,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false}
-      - run: docker build -t ghostwriter-speech:test --target speech .
+      - run: docker build -t ghostwriter:test --target speech .
       - run: $IN_IMAGE tests/breaks.py -j 4 --part ${{ matrix.part }}/4
 
   whole:                                # the real containers, set up like the README says, without an account
