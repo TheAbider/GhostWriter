@@ -12,7 +12,11 @@ GhostWriter reads three files from `config/`. You write them, and the server onl
 
 ```json
 {
-  "never": [{"id": 123456789}, {"name": "somebody"}, {"name": "somebody who might show up later", "quiet": true}],
+  "never": [
+    {"id": 123456789},
+    {"name": "somebody"},
+    {"name": "somebody who might show up later", "quiet": true}
+  ],
   "hide": [{"name": "a chat that should never be shown"}],
   "refuse": ["\u2014"],
   "stickers": "all",
