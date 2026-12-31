@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="358" height="470" viewBox="0 0 358 470" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" role="img"><title>Your client talks to Cloudflare Access over HTTPS, and only your own address can sign in there. The request goes on with a signed token through the tunnel to port 8771 of the server on your machine. The server checks signature, app, expiry, and owner, with Cloudflare's public keys, which a small helper gets every hour.</title>
+<rect x="0.5" y="191" width="357" height="278" rx="12" fill="#010409" stroke="#3d444d"/>
+<path d="M179 41L179 82" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M179 145L179 222" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M179 267L179 308" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<path d="M179 397L179 376" fill="none" stroke="#7d8590" stroke-width="1.5"/>
+<rect x="0.5" y="1" width="357" height="40" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="179" y="26" font-size="15" font-weight="600" text-anchor="middle" fill="#f0f6fc">Your client</text>
+<rect x="0.5" y="87" width="357" height="58" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="179" y="112" font-size="15" font-weight="600" text-anchor="middle" fill="#f0f6fc">Cloudflare Access</text>
+<text x="179" y="130" font-size="13" text-anchor="middle" fill="#9198a1">only your own address can sign in</text>
+<rect x="14" y="227" width="330" height="40" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="179" y="252" font-size="15" font-weight="600" text-anchor="middle" fill="#f0f6fc">tunnel</text>
+<rect x="14" y="313" width="330" height="58" rx="8" fill="#121d2f" stroke="#388bfd"/>
+<text x="179" y="338" font-size="15" font-weight="600" text-anchor="middle" fill="#f0f6fc">server</text>
+<text x="179" y="356" font-size="13" text-anchor="middle" fill="#9198a1">checks signature, app, expiry, and owner</text>
+<rect x="14" y="397" width="330" height="58" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="179" y="422" font-size="15" font-weight="600" text-anchor="middle" fill="#f0f6fc">keys</text>
+<text x="179" y="440" font-size="13" text-anchor="middle" fill="#9198a1">gets Cloudflare's public keys every hour</text>
+<text x="16.5" y="214" font-size="13" font-weight="600" fill="#9198a1">Your machine</text>
+<path d="M179 87L174.8 79L183.2 79Z" fill="#7d8590"/>
+<text x="191" y="67" font-size="13" fill="#9198a1">HTTPS</text>
+<path d="M179 227L174.8 219L183.2 219Z" fill="#7d8590"/>
+<text x="191" y="171" font-size="13" fill="#9198a1">with a signed token</text>
+<path d="M179 313L174.8 305L183.2 305Z" fill="#7d8590"/>
+<text x="191" y="293" font-size="13" fill="#9198a1">port 8771, private network</text>
+<path d="M179 371L183.2 379L174.8 379Z" fill="#7d8590"/>
+</svg>

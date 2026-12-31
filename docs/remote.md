@@ -21,27 +21,12 @@ If your client can start a program and you can log in to the server with an SSH 
 
 This is for clients that only accept a web address, like the ones on a phone. You need a domain at Cloudflare; the free plan is enough. Cloudflare signs you in, a tunnel carries your requests to the server, and the server checks every one of them again. You don't have to open a port on your router.
 
-```mermaid
----
-config:
-  look: classic
-  theme: base
-  htmlLabels: false
-  flowchart: {wrappingWidth: 320, padding: 16, diagramPadding: 10, nodeSpacing: 34, rankSpacing: 46}
-  themeVariables: {primaryColor: "#1b2733", primaryTextColor: "#e6edf3", primaryBorderColor: "#3fb68b", lineColor: "#7d8794", clusterBkg: "#8b949e1f", clusterBorder: "#8b949e80", titleColor: "#737d88", edgeLabelBackground: "#303a46"}
-  themeCSS: ".node rect, .cluster rect {rx: 8px; ry: 8px} .edgeLabel rect, .edgeLabel .background {opacity: 1; fill: #303a46; rx: 5px} .edgeLabel text, .edgeLabel tspan {fill: #e6edf3; font-size: 14px} .cluster-label text, .cluster-label tspan {font-weight: 600}"
----
-flowchart TB
-  client["Your client"]
-  access["Cloudflare Access<br/>only your own address can sign in"]
-  tunnel["tunnel"]
-  server["server<br/>checks signature, app, expiry, and owner"]
-  keys["keys<br/>gets Cloudflare's public keys every hour"]
-  client -->|"HTTPS"| access
-  access -->|"request with<br/>a signed token"| tunnel
-  tunnel -->|"port 8771,<br/>private network"| server
-  keys --> server
-```
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="images/remote-access-phone-dark.svg">
+  <source media="(max-width: 600px)" srcset="images/remote-access-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="images/remote-access-dark.svg">
+  <img alt="Your client talks to Cloudflare Access over HTTPS, and only your own address can sign in there. The request goes on with a signed token through the tunnel to port 8771 of the server on your machine. The server checks signature, app, expiry, and owner, with Cloudflare's public keys, which a small helper gets every hour." src="images/remote-access.svg">
+</picture>
 
 Stick to this order, so the login is in place before anything can be reached. The menu names are from December 2026.
 
